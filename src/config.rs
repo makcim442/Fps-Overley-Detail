@@ -1,0 +1,389 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+
+pub const DEFAULT_FONT_SIZE: i32 = 13;
+pub const DEFAULT_COLOR: &str = "#80ff00";
+pub const DEFAULT_OPACITY: i32 = 88;
+pub const DEFAULT_CPU_COLOR: &str = "#5aa9ff";
+pub const DEFAULT_GPU_COLOR: &str = "#c08bff";
+pub const DEFAULT_RAM_COLOR: &str = "#ffb454";
+pub const DEFAULT_VRAM_COLOR: &str = "#4fe3ff";
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GraphWindowConfig {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Default for GraphWindowConfig {
+    fn default() -> Self {
+        Self {
+            x: 120,
+            y: 220,
+            width: 320,
+            height: 180,
+        }
+    }
+}
+
+pub const LABEL_KEYS: [&str; 8] = ["fps", "frame", "low", "low01", "cpu", "gpu", "vram", "ram"];
+
+pub const LABEL_HINTS: [&str; 8] = [
+    "Подпись строки FPS, до 32 символов",
+    "Подпись времени кадра, до 32 символов",
+    "Подпись 1% low, до 32 символов",
+    "Подпись 0.1% low, до 32 символов",
+    "Название процессора, до 32 символов",
+    "Название видеокарты, до 32 символов",
+    "Подпись видеопамяти, до 32 символов",
+    "Название оперативной памяти, до 32 символов",
+];
+
+pub fn default_label(key: &str) -> &'static str {
+    match key {
+        "fps" => "FPS",
+        "frame" => "FRAME",
+        "low" => "1% LOW",
+        "low01" => "0.1% LOW",
+        "cpu" => "CPU",
+        "gpu" => "GPU",
+        "vram" => "VRAM",
+        "ram" => "RAM",
+        _ => "",
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub process: String,
+    pub font_size: i32,
+    pub color: String,
+    /// Индивидуальные цвета блоков. Пустая строка — использовать общий `color`.
+    pub color_cpu: String,
+    pub color_gpu: String,
+    pub color_ram: String,
+    pub color_vram: String,
+    /// Один цвет для всего оверлея: индивидуальные цвета игнорируются.
+    #[serde(default = "default_true")]
+    pub unified_color: bool,
+    pub opacity: i32,
+    pub x: i32,
+    pub y: i32,
+    #[serde(default = "default_true")]
+    pub show_fps: bool,
+    pub show_frametime: bool,
+    pub show_low: bool,
+    pub show_low01: bool,
+    pub show_cpu: bool,
+    pub show_gpu: bool,
+    pub show_ram: bool,
+    pub capture_all: bool,
+    pub show_cpu_temp: bool,
+    pub show_gpu_temp: bool,
+    #[serde(default = "default_true")]
+    pub show_gpu_hotspot: bool,
+    pub show_cpu_mhz: bool,
+    pub show_gpu_mhz: bool,
+    /// Старое общее питание CPU/GPU. Оставлено для миграции конфигов 1.7.
+    pub show_power: bool,
+    #[serde(default = "default_true")]
+    pub show_cpu_power: bool,
+    #[serde(default = "default_true")]
+    pub show_gpu_power: bool,
+    pub show_vram: bool,
+    pub show_graph_logical: bool,
+    pub show_graph_physical: bool,
+    /// Диапазон живых графиков: off | 1m | 5m | 15m.
+    pub graph_range: String,
+    pub graph_logical: GraphWindowConfig,
+    pub graph_physical: GraphWindowConfig,
+    pub overlay_mode: String,
+    /// Вид оверлея: classic | panel | compact.
+    pub overlay_style: String,
+    pub manual_labels: HashMap<String, String>,
+    /// Порог подсветки и автоубийства для панели «Видеопамять», МБ.
+    pub vram_threshold_mb: i32,
+    /// Фоновое автообновление таблицы видеопамяти.
+    pub vram_auto_refresh: bool,
+    /// Имена процессов, за которыми следит фоновый сторож.
+    pub watch_processes: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            process: String::new(),
+            font_size: DEFAULT_FONT_SIZE,
+            color: DEFAULT_COLOR.to_owned(),
+            color_cpu: String::new(),
+            color_gpu: String::new(),
+            color_ram: String::new(),
+            color_vram: String::new(),
+            unified_color: true,
+            opacity: DEFAULT_OPACITY,
+            x: 30,
+            y: 30,
+            show_fps: true,
+            show_frametime: true,
+            show_low: true,
+            show_low01: true,
+            show_cpu: true,
+            show_gpu: true,
+            show_ram: false,
+            capture_all: false,
+            show_cpu_temp: true,
+            show_gpu_temp: true,
+            show_gpu_hotspot: true,
+            show_cpu_mhz: false,
+            show_gpu_mhz: false,
+            show_power: true,
+            show_cpu_power: true,
+            show_gpu_power: true,
+            show_vram: true,
+            show_graph_logical: false,
+            show_graph_physical: false,
+            graph_range: "1m".to_owned(),
+            graph_logical: GraphWindowConfig::default(),
+            graph_physical: GraphWindowConfig {
+                x: 400,
+                ..Default::default()
+            },
+            overlay_mode: "auto".to_owned(),
+            overlay_style: "classic".to_owned(),
+            manual_labels: HashMap::new(),
+            vram_threshold_mb: 300,
+            vram_auto_refresh: false,
+            watch_processes: Vec::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let Some(path) = config_path() else {
+            return Self::default();
+        };
+        let Ok(text) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Self::default();
+        };
+        // 1.8: питание разделено на CPU/GPU, хотспот получил отдельный тумблер.
+        // Старые конфиги не содержат новых ключей — переносим значения из 1.7.
+        if let Some(object) = value.as_object_mut() {
+            let legacy_power = object
+                .get("show_power")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true);
+            let legacy_gpu_temp = object
+                .get("show_gpu_temp")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true);
+            if !object.contains_key("show_cpu_power") {
+                object.insert(
+                    "show_cpu_power".to_owned(),
+                    serde_json::Value::Bool(legacy_power),
+                );
+            }
+            if !object.contains_key("show_gpu_power") {
+                object.insert(
+                    "show_gpu_power".to_owned(),
+                    serde_json::Value::Bool(legacy_power),
+                );
+            }
+            if !object.contains_key("show_gpu_hotspot") {
+                object.insert(
+                    "show_gpu_hotspot".to_owned(),
+                    serde_json::Value::Bool(legacy_gpu_temp),
+                );
+            }
+        }
+        let mut cfg: Self = serde_json::from_value(value).unwrap_or_default();
+        cfg.normalize();
+        cfg
+    }
+
+    pub fn save(&self) {
+        let Some(path) = config_path() else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, text);
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        self.font_size = self.font_size.clamp(8, 28);
+        self.opacity = self.opacity.clamp(0, 100);
+        self.color = normalize_hex_color(&self.color).unwrap_or_else(|| DEFAULT_COLOR.to_owned());
+        for value in [
+            &mut self.color_cpu,
+            &mut self.color_gpu,
+            &mut self.color_ram,
+            &mut self.color_vram,
+        ] {
+            if value.trim().is_empty() {
+                value.clear();
+            } else if let Some(normalized) = normalize_hex_color(value) {
+                *value = normalized;
+            } else {
+                value.clear();
+            }
+        }
+        self.x = self.x.clamp(-10000, 10000);
+        self.y = self.y.clamp(-10000, 10000);
+        if self.overlay_mode != "manual" {
+            self.overlay_mode = "auto".to_owned();
+        }
+        if !matches!(self.overlay_style.as_str(), "classic" | "panel" | "compact") {
+            self.overlay_style = "classic".to_owned();
+        }
+        if !matches!(self.graph_range.as_str(), "off" | "1m" | "5m" | "15m") {
+            self.graph_range = "1m".to_owned();
+        }
+        for graph in [&mut self.graph_logical, &mut self.graph_physical] {
+            graph.width = graph.width.clamp(200, 800);
+            graph.height = graph.height.clamp(100, 500);
+            graph.x = graph.x.clamp(-10000, 10000);
+            graph.y = graph.y.clamp(-10000, 10000);
+        }
+        self.manual_labels.retain(|key, _| LABEL_KEYS.contains(&key.as_str()));
+        for key in LABEL_KEYS {
+            if let Some(value) = self.manual_labels.get_mut(key) {
+                if validate_label(value).is_err() {
+                    *value = default_label(key).to_owned();
+                }
+            }
+        }
+        self.vram_threshold_mb = self.vram_threshold_mb.clamp(16, 65_536);
+        self.watch_processes.retain(|name| {
+            let trimmed = name.trim();
+            !trimmed.is_empty()
+                && trimmed.chars().count() <= 260
+                && !trimmed.chars().any(|ch| ch.is_control())
+        });
+        for name in &mut self.watch_processes {
+            *name = name.trim().to_owned();
+        }
+        self.watch_processes.sort_by_key(|name| name.to_lowercase());
+        self.watch_processes
+            .dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        self.watch_processes.truncate(32);
+    }
+
+    pub fn manual_mode(&self) -> bool {
+        self.overlay_mode == "manual"
+    }
+
+    /// Итоговый цвет блока: общий, если включён единый цвет или свой не задан.
+    pub fn color_hex(&self, key: &str) -> String {
+        let global =
+            normalize_hex_color(&self.color).unwrap_or_else(|| DEFAULT_COLOR.to_owned());
+        if self.unified_color {
+            return global;
+        }
+        let (raw, fallback) = match key {
+            "cpu" => (&self.color_cpu, DEFAULT_CPU_COLOR),
+            "gpu" => (&self.color_gpu, DEFAULT_GPU_COLOR),
+            "ram" => (&self.color_ram, DEFAULT_RAM_COLOR),
+            "vram" => (&self.color_vram, DEFAULT_VRAM_COLOR),
+            _ => return global,
+        };
+        normalize_hex_color(raw).unwrap_or_else(|| fallback.to_owned())
+    }
+
+    pub fn set_component_color(&mut self, key: &str, color: &str) {
+        let value = normalize_hex_color(color).unwrap_or_default();
+        match key {
+            "cpu" => self.color_cpu = value,
+            "gpu" => self.color_gpu = value,
+            "ram" => self.color_ram = value,
+            "vram" => self.color_vram = value,
+            _ => {}
+        }
+    }
+
+    pub fn label(&self, key: &str) -> String {
+        if self.manual_mode() {
+            self.manual_labels
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| default_label(key).to_owned())
+        } else {
+            default_label(key).to_owned()
+        }
+    }
+
+    pub fn fill_manual_labels(&mut self) {
+        for key in LABEL_KEYS {
+            self.manual_labels
+                .entry(key.to_owned())
+                .or_insert_with(|| default_label(key).to_owned());
+        }
+    }
+}
+
+pub fn config_path() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData/Roaming")))?;
+    Some(base.join("FPSOverlay").join("config.json"))
+}
+
+pub fn normalize_hex_color(text: &str) -> Option<String> {
+    let s = text.trim().trim_start_matches('#');
+    let (r, g, b) = match s.len() {
+        3 => {
+            let r = u8::from_str_radix(&s[0..1].repeat(2), 16).ok()?;
+            let g = u8::from_str_radix(&s[1..2].repeat(2), 16).ok()?;
+            let b = u8::from_str_radix(&s[2..3].repeat(2), 16).ok()?;
+            (r, g, b)
+        }
+        6 | 8 => {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            (r, g, b)
+        }
+        _ => return None,
+    };
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+}
+
+pub fn hex_to_rgb(text: &str) -> (u8, u8, u8) {
+    let normalized = normalize_hex_color(text).unwrap_or_else(|| DEFAULT_COLOR.to_owned());
+    let s = normalized.trim_start_matches('#');
+    (
+        u8::from_str_radix(&s[0..2], 16).unwrap_or(0x39),
+        u8::from_str_radix(&s[2..4], 16).unwrap_or(0xff),
+        u8::from_str_radix(&s[4..6], 16).unwrap_or(0x88),
+    )
+}
+
+pub fn validate_label(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Введите значение".to_owned());
+    }
+    if trimmed.chars().count() > 32 {
+        return Err("Не более 32 символов".to_owned());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Недопустимые символы".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}

@@ -1,0 +1,19 @@
+[package]
+name = "fps_overlay_rs"
+version = "1.10.5"
+edition = "2024"
+
+[dependencies]
+csv = "1.4.0"
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
+global-hotkey = "0.10"
+ico = "0.6.0"
+raw-window-handle = "0.6"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sysinfo = "0.40"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+winreg = "0.56.0"
+
+[build-dependencies]
+embed-resource = "3"

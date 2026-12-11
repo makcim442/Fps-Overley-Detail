@@ -1,0 +1,16 @@
+/target
+
+# .NET build artifacts helper'а
+/sensors/FodSensors/bin/
+/sensors/FodSensors/obj/
+*.pdb
+
+# локальные сборки и архивы
+/FOD.exe
+*.zip
+*.bak
+*.log
+
+# IDE
+.vs/
+*.user

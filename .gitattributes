@@ -1,0 +1,4 @@
+*.exe binary
+*.dll binary
+*.ico binary
+*.pdb binary

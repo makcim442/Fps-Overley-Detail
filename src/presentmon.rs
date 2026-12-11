@@ -1,0 +1,410 @@
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::{BufReader, Read};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+pub const PRESENTMON_VERSION: &str = "2.6.0";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const SESSION_NAME: &str = "FPSOverlay";
+const PRESENTMON_BYTES: &[u8] = include_bytes!("../bin/PresentMon.exe");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusKind {
+    Starting,
+    Capturing,
+    Error,
+    Stopped,
+}
+
+#[derive(Clone, Debug)]
+pub struct PmEvent {
+    pub kind: StatusKind,
+    pub text: String,
+}
+
+#[derive(Default)]
+pub struct Metrics {
+    fts: VecDeque<f64>,
+    fts_sum: f64,
+    low_fts: VecDeque<(u64, f64)>,
+    low_sum: f64,
+    tail: VecDeque<(u64, f64)>,
+    tail_sum: f64,
+    last_add: Option<Instant>,
+}
+
+impl Metrics {
+    pub fn reset(&mut self) {
+        self.fts.clear();
+        self.low_fts.clear();
+        self.tail.clear();
+        self.fts_sum = 0.0;
+        self.low_sum = 0.0;
+        self.tail_sum = 0.0;
+        self.last_add = None;
+    }
+
+    pub fn add_frame(&mut self, ft_ms: f64, app: u64) {
+        if !ft_ms.is_finite() || ft_ms <= 0.0 || ft_ms > 10_000.0 {
+            return;
+        }
+        self.last_add = Some(Instant::now());
+        self.fts.push_back(ft_ms);
+        self.fts_sum += ft_ms;
+        while self.fts_sum > 1500.0 && self.fts.len() > 1 {
+            self.fts_sum -= self.fts.pop_front().unwrap_or(0.0);
+        }
+
+        self.low_fts.push_back((app, ft_ms));
+        self.low_sum += ft_ms;
+        while self.low_sum > 5000.0 && self.low_fts.len() > 1 {
+            self.low_sum -= self.low_fts.pop_front().map(|(_, ft)| ft).unwrap_or(0.0);
+        }
+
+        self.tail.push_back((app, ft_ms));
+        self.tail_sum += ft_ms;
+        while self.tail_sum > 20_000.0 && self.tail.len() > 1 {
+            self.tail_sum -= self.tail.pop_front().map(|(_, ft)| ft).unwrap_or(0.0);
+        }
+    }
+
+    pub fn snapshot(&self) -> (f64, f64, f64, f64) {
+        let Some(last_add) = self.last_add else {
+            return (0.0, 0.0, 0.0, 0.0);
+        };
+        if self.fts.is_empty() || last_add.elapsed() > Duration::from_secs(2) {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let avg_ft = self.fts_sum / self.fts.len() as f64;
+        let fps = if avg_ft > 0.0 { 1000.0 / avg_ft } else { 0.0 };
+        let mut low1 = 0.0;
+        let mut low01 = 0.0;
+        if self.low_fts.len() >= 20 {
+            let best = dominant_app(self.low_fts.iter());
+            let mut arr: Vec<f64> = self
+                .low_fts
+                .iter()
+                .filter(|(app, _)| best.map(|best| *app == best).unwrap_or(true))
+                .map(|(_, ft)| *ft)
+                .collect();
+            if arr.len() < 20 {
+                arr = self.low_fts.iter().map(|(_, ft)| *ft).collect();
+            }
+            arr.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let idx = ((arr.len() as f64 * 0.99) as usize).min(arr.len() - 1);
+            let p99 = arr[idx];
+            if p99 > 0.0 {
+                low1 = 1000.0 / p99;
+            }
+        }
+        if self.tail.len() >= 1000 && self.tail_sum >= 19_000.0 {
+            if let Some(best) = dominant_app(self.tail.iter()) {
+                let mut arr: Vec<f64> = self
+                    .tail
+                    .iter()
+                    .filter(|(app, _)| *app == best)
+                    .map(|(_, ft)| *ft)
+                    .collect();
+                arr.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                if arr.len() >= 100 {
+                    let idx = ((arr.len() as f64 * 0.999) as usize).min(arr.len() - 1);
+                    let p999 = arr[idx];
+                    if p999 > 0.0 {
+                        low01 = 1000.0 / p999;
+                    }
+                }
+            }
+        }
+        (fps, avg_ft, low1, low01)
+    }
+}
+
+/// Приложение с наибольшим числом кадров в окне; `0` — служебные процессы.
+fn dominant_app<'a>(frames: impl Iterator<Item = &'a (u64, f64)>) -> Option<u64> {
+    let mut counts: HashMap<u64, usize> = HashMap::new();
+    for (app, _) in frames {
+        if *app != 0 {
+            *counts.entry(*app).or_default() += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|(app, _)| app)
+}
+
+pub struct PresentMonRunner {
+    stop: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl PresentMonRunner {
+    pub fn start(
+        exe: PathBuf,
+        process: Option<String>,
+        metrics: Arc<Mutex<Metrics>>,
+        status_tx: Sender<PmEvent>,
+    ) -> Result<Self, String> {
+        let mut command = Command::new(&exe);
+        command.arg("--output_stdout");
+        if let Some(name) = &process {
+            command.arg("--process_name").arg(name);
+        }
+        command
+            .arg("--no_console_stats")
+            .arg("--stop_existing_session")
+            .arg("--terminate_on_proc_exit")
+            .arg("--v2_metrics")
+            .arg("--no_track_gpu")
+            .arg("--no_track_input")
+            .arg("--no_track_display")
+            .arg("--session_name")
+            .arg(SESSION_NAME)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+
+        let child = command.spawn().map_err(|err| err.to_string())?;
+        let child = Arc::new(Mutex::new(Some(child)));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let stdout = {
+            let mut guard = child.lock().unwrap();
+            guard
+                .as_mut()
+                .and_then(|c| c.stdout.take())
+                .ok_or_else(|| "Не удалось открыть поток PresentMon".to_owned())?
+        };
+
+        let thread_child = Arc::clone(&child);
+        let thread_stop = Arc::clone(&stop);
+        let process_for_thread = process.clone();
+        let tx = status_tx.clone();
+
+        let target_text = process.clone().unwrap_or_else(|| "все окна".to_owned());
+        let _ = tx.send(PmEvent {
+            kind: StatusKind::Starting,
+            text: format!("Ожидание кадров: {target_text}"),
+        });
+
+        thread::Builder::new()
+            .name("presentmon-reader".to_owned())
+            .spawn(move || {
+                read_presentmon(
+                    stdout,
+                    process_for_thread,
+                    metrics,
+                    tx,
+                    thread_stop,
+                    thread_child,
+                );
+            })
+            .map_err(|err| err.to_string())?;
+
+        Ok(Self { stop, child })
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+            }
+        }
+        thread::spawn(|| {
+            thread::sleep(Duration::from_millis(250));
+            cleanup_session();
+        });
+    }
+}
+
+fn read_presentmon(
+    stdout: std::process::ChildStdout,
+    process: Option<String>,
+    metrics: Arc<Mutex<Metrics>>,
+    tx: Sender<PmEvent>,
+    stop: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+) {
+    #[cfg(debug_assertions)]
+    eprintln!("[dbg] pm reader started");
+    let reader = BufReader::new(stdout);
+    let mut csv = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(reader);
+    let mut header: Option<Vec<String>> = None;
+    let mut idx_ft: Option<usize> = None;
+    let mut idx_app: Option<usize> = None;
+
+    for record in csv.records() {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let Ok(record) = record else {
+            continue;
+        };
+        let row: Vec<String> = record.iter().map(|s| s.to_owned()).collect();
+        if row.is_empty() {
+            continue;
+        }
+        if header.is_none() {
+            let mut cells = row.clone();
+            if let Some(first) = cells.first_mut() {
+                *first = first.trim_start_matches('\u{feff}').to_owned();
+            }
+            idx_ft = cells.iter().position(|c| c == "FrameTime");
+            idx_app = cells.iter().position(|c| c == "Application");
+            header = Some(cells);
+            if idx_ft.is_none() {
+                let _ = tx.send(PmEvent {
+                    kind: StatusKind::Error,
+                    text: "PresentMon вернул неожиданный формат CSV".to_owned(),
+                });
+                break;
+            }
+            let target_text = process.clone().unwrap_or_else(|| "все окна".to_owned());
+            let _ = tx.send(PmEvent {
+                kind: StatusKind::Capturing,
+                text: format!("Захват: {target_text}"),
+            });
+            continue;
+        }
+
+        let ft_idx = idx_ft.unwrap_or(0);
+        if row.len() <= ft_idx {
+            continue;
+        }
+        if let (Some(app_idx), Some(name)) = (idx_app, process.as_deref()) {
+            if row.len() > app_idx && !row[app_idx].trim().eq_ignore_ascii_case(name) {
+                continue;
+            }
+        }
+        if let Some(app_idx) = idx_app {
+            if let Some(name) = row.get(app_idx) {
+                if name.eq_ignore_ascii_case("fps_overlay_rs.exe")
+                    || name.eq_ignore_ascii_case("fod.exe")
+                {
+                    continue;
+                }
+            }
+        }
+        if let Ok(ft) = row[ft_idx].parse::<f64>() {
+            let key = idx_app
+                .and_then(|app_idx| row.get(app_idx))
+                .map(|name| app_key(name))
+                .unwrap_or(1);
+            if let Ok(mut metrics) = metrics.lock() {
+                metrics.add_frame(ft, key);
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    eprintln!("[dbg] pm reader loop ended, stop={}", stop.load(Ordering::SeqCst));
+    if stop.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let mut stderr_text = String::new();
+    let child = child.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(mut child) = child {
+        let _status = child.wait();
+        #[cfg(debug_assertions)]
+        eprintln!("[dbg] pm wait status: {_status:?}");
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut stderr_text);
+        }
+    }
+
+    let stderr_text = stderr_text.trim();
+    if !stderr_text.is_empty() {
+        let last_line = stderr_text
+            .lines()
+            .last()
+            .unwrap_or(stderr_text)
+            .trim()
+            .to_owned();
+        let _ = tx.send(PmEvent {
+            kind: StatusKind::Error,
+            text: format!("PresentMon: {last_line}"),
+        });
+    } else {
+        let _ = tx.send(PmEvent {
+            kind: StatusKind::Stopped,
+            text: "PresentMon завершился (игра закрыта?)".to_owned(),
+        });
+    }
+    cleanup_session();
+}
+
+fn app_key(name: &str) -> u64 {
+    let name = name.trim();
+    if name.is_empty()
+        || name.eq_ignore_ascii_case("dwm.exe")
+        || name.eq_ignore_ascii_case("fps_overlay_rs.exe")
+        || name.eq_ignore_ascii_case("fod.exe")
+    {
+        return 0;
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in name.as_bytes() {
+        hash ^= byte.to_ascii_lowercase() as u64;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+fn cleanup_session() {
+    let _ = Command::new("logman")
+        .args(["stop", SESSION_NAME, "-ets"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+pub fn find_presentmon() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()));
+    if let Some(dir) = &exe_dir {
+        for candidate in [dir.join("PresentMon.exe"), dir.join("bin").join("PresentMon.exe")] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let temp = std::env::temp_dir()
+        .join("FPSOverlay")
+        .join(format!("PresentMon-{PRESENTMON_VERSION}.exe"));
+    if let Ok(meta) = fs::metadata(&temp) {
+        if meta.len() == PRESENTMON_BYTES.len() as u64 {
+            return Some(temp);
+        }
+    }
+    if let Some(parent) = temp.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let temp_file = temp.with_extension("tmp");
+    if fs::write(&temp_file, PRESENTMON_BYTES).is_ok() {
+        if fs::rename(&temp_file, &temp).is_ok() {
+            return Some(temp);
+        }
+        let _ = fs::remove_file(&temp_file);
+    }
+    None
+}
