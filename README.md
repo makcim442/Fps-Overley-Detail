@@ -8,8 +8,6 @@ Frame capture uses ETW (Intel PresentMon 2.6.0) — no injection into games and 
 hooks. Temperatures, clocks, power and VRAM are read by the bundled
 `FOD.Sensors.exe` helper built on LibreHardwareMonitorLib and PawnIO.
 
-> **UI language:** the application interface is currently in Russian. This
-> repository and its documentation are in English.
 
 **Download:** [latest release](https://github.com/makcim442/Fps-Overley-Detail/releases/latest) — `FOD.exe` (portable, no installation required).
 
