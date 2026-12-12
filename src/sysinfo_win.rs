@@ -529,7 +529,7 @@ pub fn set_dark_titlebar(hwnd: *mut c_void) {
     }
 }
 
-/// Убирает системную рамку и тень у прозрачных always-on-top окон оверлея.
+/// Removes the system frame and shadow from transparent always-on-top overlay windows.
 pub fn strip_overlay_window_frames() {
     unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> i32 {
         let pid = lparam as u32;
@@ -560,9 +560,9 @@ pub fn strip_overlay_window_frames() {
                 size_of::<i32>() as u32,
             );
         }
-        // Winit для безрамочных окон с тенью резервирует 1px неclient-области
-        // сверху (WM_NCCALCSIZE), и DWM рисует там тёмную полоску. Обрезаем
-        // только этот пиксель: клиентская область и её размер не меняются.
+        // For borderless windows with a shadow, winit reserves 1px of non-client area
+        // at the top (WM_NCCALCSIZE), and DWM draws a dark strip there. We clip
+        // only that pixel: the client area and its size stay unchanged.
         let probe = unsafe { CreateRectRgn(0, 0, 0, 0) };
         if !probe.is_null() {
             let region_type = unsafe { GetWindowRgn(hwnd, probe) };
@@ -572,7 +572,7 @@ pub fn strip_overlay_window_frames() {
             if region_type == RGN_ERROR {
                 let clip = unsafe { CreateRectRgn(0, 1, 32767, 32767) };
                 if !clip.is_null() {
-                    // После успешного SetWindowRgn регион принадлежит системе.
+                    // After a successful SetWindowRgn the region is owned by the system.
                     unsafe {
                         SetWindowRgn(hwnd, clip, 1);
                     }
@@ -635,7 +635,7 @@ pub struct HardwareInventory {
     pub source: String,
 }
 
-/// Полная инвентаризация железа. PowerShell/CIM работает без прав администратора.
+/// Full hardware inventory. PowerShell/CIM works without administrator rights.
 pub fn collect_hardware_inventory() -> HardwareInventory {
     collect_inventory_powershell().unwrap_or_else(fallback_inventory)
 }

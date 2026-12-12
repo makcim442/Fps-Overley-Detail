@@ -72,8 +72,8 @@ fn parse_args() -> Args {
 }
 
 fn main() -> eframe::Result<()> {
-    // IFEO-пустышка: Windows запускает FOD как «отладчик» заблокированного exe.
-    // Процесс должен молча завершиться, чтобы целевой exe не стартовал.
+    // IFEO stub: Windows launches FOD as the "debugger" of a blocked exe.
+    // The process must exit silently so the target exe never starts.
     if std::env::args().any(|arg| arg == "--ifeo-block") {
         return Ok(());
     }
@@ -883,8 +883,8 @@ impl FpsOverlayApp {
         if let Ok(mut state) = self.vram_shared.lock() {
             if let Some(report) = state.report.as_mut() {
                 report.processes.retain(|process| process.pid != pid);
-                // Сводка считается по адаптеру, а не по сумме процессов:
-                // оставляем её до ближайшего фонового опроса.
+                // The summary is calculated from the adapter, not the sum of processes:
+                // keep it until the next background poll.
             }
         }
     }
@@ -5355,7 +5355,7 @@ impl FpsOverlayApp {
         });
 
         if just_shown {
-            // Убираем 1px системной полоски сразу после создания окна.
+            // Remove the 1px system strip right after the window is created.
             sysinfo_win::strip_overlay_window_frames();
         }
         if self.last_overlay_raise.elapsed() >= Duration::from_secs(2) {
@@ -5496,7 +5496,7 @@ impl FpsOverlayApp {
             }
         }
 
-        // Клик по строке VRAM (в режиме перемещения окно не сквозное).
+        // Click on the VRAM row (the window is not click-through in move mode).
         let watch_rect = data.watch_line.as_ref().and_then(|text| match style {
             OverlayStyle::Classic => classic_layout.as_ref().map(|(layout, pad)| {
                 let mut y = origin.y + *pad;
@@ -6657,7 +6657,7 @@ fn paint_overlay_notice(
         );
         painter.galley(rect.min + pad, galley, Color32::WHITE);
     } else {
-        // При 0% фон убирается полностью: текст остаётся с тёмной обводкой.
+        // At 0% the background is removed entirely: text keeps a dark outline.
         let text_pos = rect.min + pad;
         for offset in [
             Vec2::new(-1.0, 0.0),

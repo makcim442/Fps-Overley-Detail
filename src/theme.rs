@@ -8,7 +8,7 @@ use eframe::egui::{
 use eframe::egui::epaint::Hsva;
 
 // ---------------------------------------------------------------------------
-// Палитра «графит + акцент»
+// Graphite + accent palette
 // ---------------------------------------------------------------------------
 
 pub const BG: Color32 = Color32::from_rgb(0x09, 0x0c, 0x10);
@@ -56,7 +56,7 @@ pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
-/// Линейное смешивание двух цветов в sRGB.
+/// Linear blend of two colors in sRGB.
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     Color32::from_rgb(
@@ -66,13 +66,13 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// Уникальный цвет для каждого ядра — чтобы линии и легенда совпадали.
+/// Unique color per core so lines and the legend match.
 pub fn core_color(core: usize, total: usize) -> Color32 {
     let hue = core as f32 / total.max(1) as f32 * 0.86;
     Color32::from(Hsva::new(hue, 0.62, 1.0, 1.0))
 }
 
-/// Цвет метрики по порогам: <60%/<70°C зелёный, <85%/<85°C жёлтый, иначе красный.
+/// Metric color by threshold: <60%/<70°C green, <85%/<85°C yellow, otherwise red.
 pub fn level_color(load: Option<f32>, temp: Option<f32>, alpha: u8) -> Color32 {
     let load_hot = load.map(|v| v >= 85.0).unwrap_or(false);
     let temp_hot = temp.map(|v| v >= 85.0).unwrap_or(false);
@@ -265,7 +265,7 @@ pub fn apply_style(ctx: &egui::Context, accent: Color32) {
 }
 
 // ---------------------------------------------------------------------------
-// Иконки
+// Icons
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
@@ -409,7 +409,7 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
 }
 
 // ---------------------------------------------------------------------------
-// Каркас и заголовки
+// Layout and headers
 // ---------------------------------------------------------------------------
 
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -426,7 +426,7 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-/// Вложенная карточка для компонента или группы настроек.
+/// Nested card for a component or a settings group.
 pub fn subcard<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let frame = egui::Frame::NONE
         .fill(CARD3)
@@ -471,7 +471,7 @@ pub fn card_head(ui: &mut Ui, title: &str, subtitle: &str) {
     }
 }
 
-/// Крупнее и жирнее обычного `card_head` — для страницы «WiN».
+/// Larger and bolder than the regular `card_head` — used on the WiN page.
 pub fn card_head_bold(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.label(
         RichText::new(title)
@@ -500,7 +500,7 @@ pub fn section_title(ui: &mut Ui, text: &str) {
     ui.add_space(2.0);
 }
 
-/// Компактная сворачиваемая секция: вся строка заголовка кликабельна.
+/// Compact collapsible section: the whole header row is clickable.
 pub fn section(
     ui: &mut Ui,
     id: &str,
@@ -592,7 +592,7 @@ pub fn info_note(ui: &mut Ui, text: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Навигация и статусы
+// Navigation and status
 // ---------------------------------------------------------------------------
 
 pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, active: bool) -> bool {
@@ -787,7 +787,7 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) {
 }
 
 // ---------------------------------------------------------------------------
-// Переключатели и чипы
+// Toggles and chips
 // ---------------------------------------------------------------------------
 
 fn paint_switch(
@@ -870,7 +870,7 @@ pub fn toggle_color(ui: &mut Ui, on: &mut bool, label: &str, color: Color32) -> 
     }
 }
 
-/// Маленький переключатель без подписи — для карточек компонентов.
+/// Small unlabeled toggle for component cards.
 pub fn switch_color(ui: &mut Ui, on: &mut bool, color: Color32) -> bool {
     let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), Sense::click());
@@ -932,7 +932,7 @@ pub fn toggle_tile(ui: &mut Ui, label: &str, on: &mut bool, color: Color32) -> b
     }
 }
 
-/// Компактный чип-переключатель для подметрик компонента.
+/// Compact chip toggle for a component sub-metric.
 pub fn chip_color(ui: &mut Ui, label: &str, on: &mut bool, color: Color32) -> bool {
     let enabled = ui.is_enabled();
     let width = (label.chars().count() as f32 * 5.9 + 15.0).max(31.0);
@@ -988,7 +988,7 @@ pub fn chip_color(ui: &mut Ui, label: &str, on: &mut bool, color: Color32) -> bo
 }
 
 // ---------------------------------------------------------------------------
-// Метрики и железо
+// Metrics and hardware
 // ---------------------------------------------------------------------------
 
 fn spark_path(values: &[f32]) -> Option<Vec<egui::Pos2>> {
@@ -1598,7 +1598,7 @@ pub fn keycap(ui: &mut Ui, text: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Строки настроек, цветовые точки, карточки компонентов
+// Settings rows, color dots, component cards
 // ---------------------------------------------------------------------------
 
 pub fn slider_row(
@@ -1697,7 +1697,7 @@ pub fn color_dot(ui: &mut Ui, color: &mut Color32, size: f32) -> bool {
         })
         .is_some()
     {
-        // попап просто открыт; изменение цвета отслеживается выше
+        // the popup is simply open; the color change is tracked above
     }
     changed
 }
@@ -1726,7 +1726,7 @@ pub struct CompAction {
     pub color_changed: bool,
 }
 
-/// Карточка компонента: тег, имя, цвет, мастер-переключатель и произвольное тело.
+/// Component card: tag, name, color, master toggle and arbitrary body.
 pub fn comp_card<R>(
     ui: &mut Ui,
     tag: &str,

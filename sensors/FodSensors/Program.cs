@@ -63,7 +63,7 @@ static class Program
         double? rawTotal = totalSensor?.Value;
         if (rawUsed is null && rawTotal is null) return (null, null);
 
-        // LHM отдаёт видеопамять в МБ, но на всякий случай приводим байты/КБ к МБ.
+        // LHM reports video memory in MB, but normalize bytes/KB to MB just in case.
         double reference = rawTotal ?? rawUsed ?? 0;
         double divisor = reference >= 1_000_000_000 ? 1024.0 * 1024.0
                        : reference >= 1_000_000 ? 1024.0
@@ -112,9 +112,9 @@ static class Program
                 double? cpuTemp = PickTemperature(cpuSensors, "CPU Package", "Tctl", "Tdie", "Core Max");
                 if (cpuTemp is < 20 or > 110) cpuTemp = null;
                 double? cpuPower = PickPower(cpuSensors, "Package", "PPT", "CPU Package");
-                // Берём «сырую» частоту ядер (Core #N), а не эффективную
-                // (Core #N (Effective)): эффективная в простое падает до 1-2 ГГц
-                // и занижает среднее, хотя в Dispetcher показан буст 4+ ГГц.
+                // Use the raw core clock (Core #N), not the effective one
+                // (Core #N (Effective)): the effective clock drops to 1-2 GHz at idle
+                // and lowers the average, while Task Manager shows a 4+ GHz boost.
                 var cpuClocks = cpuSensors
                     .Where(s => s.SensorType == SensorType.Clock && s.Value.HasValue &&
                                 s.Name.StartsWith("Core #", StringComparison.OrdinalIgnoreCase) &&

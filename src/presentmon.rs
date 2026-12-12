@@ -128,7 +128,7 @@ impl Metrics {
     }
 }
 
-/// Приложение с наибольшим числом кадров в окне; `0` — служебные процессы.
+/// Application with the most frames in the window; `0` means service processes.
 fn dominant_app<'a>(frames: impl Iterator<Item = &'a (u64, f64)>) -> Option<u64> {
     let mut counts: HashMap<u64, usize> = HashMap::new();
     for (app, _) in frames {

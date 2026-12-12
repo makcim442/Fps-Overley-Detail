@@ -73,7 +73,7 @@ const SYSTEM_PROCESS_NAMES: &[&str] = &[
     "presentmon-2.6.0-x64.exe",
 ];
 
-/// Один процесс и его выделенная видеопамять (МБ).
+/// A single process and its dedicated video memory (MB).
 #[derive(Clone, Debug)]
 pub struct ProcessVram {
     pub pid: u32,
@@ -222,14 +222,14 @@ fn push_notice(notices: &Arc<Mutex<Vec<WatchNotice>>>, text: String) {
     }
 }
 
-/// Снимок потребления видеопамяти по процессам.
+/// Per-process video memory usage snapshot.
 ///
-/// По процессам берётся `\GPU Process Memory(*)\Dedicated Usage` (в байтах) —
-/// то же значение, что в столбце «Выделенная GPU-память» диспетчера задач.
-/// Общая занятость берётся из `\GPU Adapter Memory(*)\Dedicated Usage`: это
-/// физически занятая выделенная память адаптера, она совпадает с графиком
-/// диспетчера задач. Сумма по процессам может быть больше из-за вытесненных
-/// и общих аллокаций, поэтому для сводки она не используется.
+/// Per-process values come from `\GPU Process Memory(*)\Dedicated Usage` (in
+/// bytes) — the same value as Task Manager's "Dedicated GPU memory" column.
+/// Total usage comes from `\GPU Adapter Memory(*)\Dedicated Usage`: the
+/// physically used dedicated memory of the adapter, matching the Task Manager
+/// graph. The sum across processes can be larger because of evicted and
+/// shared allocations, so it is not used for the summary.
 pub fn collect_report(total_hint_mb: u64) -> Result<VramReport, String> {
     let counters = read_gpu_counters()?;
     let adapter_dedicated_bytes = counters.adapter_dedicated_bytes;
@@ -267,8 +267,8 @@ pub fn collect_report(total_hint_mb: u64) -> Result<VramReport, String> {
     } else {
         total_vram_mb()
     };
-    // На ноутбуках с iGPU суммарный Dedicated Usage адаптеров может быть
-    // чуть больше объёма дискретной карты — не показываем занято больше total.
+    // On laptops with an iGPU the combined adapter Dedicated Usage can be
+    // slightly above the discrete card capacity — never show used above total.
     let used_mb = if total_mb > 0 {
         used_mb.min(total_mb)
     } else {
@@ -421,7 +421,7 @@ fn pwstr(ptr: *const u16) -> String {
     }
 }
 
-/// Максимальный объём видеопамяти в МБ из ключей драйверов видеокарт.
+/// Maximum video memory in MB from the graphics driver registry keys.
 pub fn total_vram_mb() -> u64 {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let Ok(base) = hklm.open_subkey_with_flags(
@@ -487,7 +487,7 @@ pub fn is_windows_path(path: &str) -> bool {
         || normalized.starts_with(r"c:\windows")
 }
 
-/// Причина, по которой процесс нельзя убивать или блокировать.
+/// Reason why a process cannot be killed or blocked.
 pub fn protected_reason(name: &str, exe: Option<&str>) -> Option<&'static str> {
     let lower = name.trim().to_lowercase();
     if SYSTEM_PROCESS_NAMES.contains(&lower.as_str()) {
@@ -594,9 +594,9 @@ pub fn unblock_process(name: &str) -> Result<(), String> {
         .map_err(|err| format!("Не удалось удалить Debugger: {err}"))?;
     let _ = key.delete_value(IFEO_MARKER);
     let _ = key.delete_value(IFEO_TARGET);
-    // Удаляем ключ целиком только если в нём не осталось чужих значений или
-    // подветок (например, PerfOptions). Иначе оставляем их нетронутыми:
-    // блокировка уже снята удалением Debugger.
+    // Delete the key entirely only when no third-party values or subkeys
+    // (for example PerfOptions) remain. Otherwise leave them untouched:
+    // the block is already removed by deleting Debugger.
     let has_values = key.enum_values().next().is_some();
     let has_subkeys = key.enum_keys().next().is_some();
     drop(key);
@@ -686,7 +686,7 @@ mod tests {
         std::fs::copy(r"C:\Windows\System32\ping.exe", &temp).expect("копия ping");
         let exe = temp.to_string_lossy().to_string();
 
-        // Чужая настройка внутри той же ветки IFEO должна пережить снятие блока.
+        // A third-party setting inside the same IFEO key must survive unblocking.
         let hklm = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
         let ifeo = hklm
             .open_subkey_with_flags(IFEO_PATH, KEY_READ | KEY_WRITE)

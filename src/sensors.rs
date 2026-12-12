@@ -186,7 +186,7 @@ impl CpuFrequencyMonitor {
         monitor
     }
 
-    /// Частота в стиле Диспетчера задач: базовая частота × текущий процент производительности.
+    /// Task Manager style clock: base clock × current performance percentage.
     pub fn values(&mut self) -> Vec<f32> {
         if !self.ok {
             return Vec::new();
@@ -260,12 +260,12 @@ unsafe fn counter_values(counter: PDH_HCOUNTER) -> Vec<(String, f32)> {
     }
 }
 
-/// Средняя частота по всем логическим ядрам/потокам.
+/// Average clock across all logical cores/threads.
 pub fn logical_average(values: &[f32]) -> Option<f32> {
     average(values)
 }
 
-/// Средняя частота по физическим ядрам: values идут в порядке логических процессоров.
+/// Average clock across physical cores: values are ordered by logical processor.
 pub fn physical_average(values: &[f32]) -> Option<f32> {
     if values.is_empty() {
         return None;

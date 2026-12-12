@@ -1,141 +1,146 @@
 # Fps Overlay Deteil
 
-Лёгкий оверлей FPS и диагностический дашборд для Windows: фреймтайм, 1% и
-0.1% low, загрузка и температуры CPU/GPU, видеопамять, питание и живые датчики.
+A lightweight FPS overlay and hardware diagnostics dashboard for Windows: frame
+times, 1% and 0.1% lows, CPU/GPU load and temperatures, VRAM, power draw and
+live sensor data.
 
-Замер кадров идёт через ETW (Intel PresentMon 2.6.0) — без инжекта в игры и без
-хуков. Температуры, частоты, ватты и видеопамять читает встроенный helper
-`FOD.Sensors.exe` на базе LibreHardwareMonitorLib и PawnIO.
+Frame capture uses ETW (Intel PresentMon 2.6.0) — no injection into games and no
+hooks. Temperatures, clocks, power and VRAM are read by the bundled
+`FOD.Sensors.exe` helper built on LibreHardwareMonitorLib and PawnIO.
 
-**Скачать:** [последний релиз](https://github.com/makcim442/Fps-Overley-Detail/releases/latest) — `FOD.exe` (портативный, установка не нужна).
+> **UI language:** the application interface is currently in Russian. This
+> repository and its documentation are in English.
 
-## Возможности
+**Download:** [latest release](https://github.com/makcim442/Fps-Overley-Detail/releases/latest) — `FOD.exe` (portable, no installation required).
 
-- FPS, время кадра, 1% low и 0.1% low.
-- CPU: название, загрузка, температура, частота, питание.
-- GPU: название, загрузка, температура, hot spot, частота, питание.
-- VRAM и RAM: занято/всего и загрузка.
-- Три вида оверлея: классический, панель и компактный.
-- Контроль видеопамяти по процессам: завершение, блокировка запуска (IFEO),
-  фоновый сторож и автообновление.
-- Страница «WiN»: полный состав компьютера — ОС, материнская плата, BIOS,
-  CPU, GPU, RAM и накопители.
-- Живые графики загрузки CPU (16 логических или 8 физических потоков) и FPS.
-- Настройка цветов, шрифта, прозрачности фона и подписей.
-- Тёмная «графитовая» тема, боковое меню из шести разделов.
+## Features
 
-## Быстрый старт
+- FPS, frame time, 1% low and 0.1% low.
+- CPU: name, load, temperature, clock, power.
+- GPU: name, load, temperature, hot spot, clock, power.
+- VRAM and RAM: used/total and load.
+- Three overlay layouts: Classic, Panel and Compact.
+- Per-process VRAM control: terminate, block launch (IFEO), background watcher
+  and auto-refresh.
+- **WiN** page: full hardware inventory — OS, motherboard, BIOS, CPU, GPU, RAM
+  and storage.
+- Live CPU load graphs (16 logical or 8 physical threads) and FPS history.
+- Configurable colors, font size, background transparency and labels.
+- Dark graphite theme with a six-section sidebar.
 
-1. Запустите `FOD.exe` от имени администратора (нужен для ETW и датчиков).
-2. При первом запуске SmartScreen: «Подробнее» → «Выполнить в любом случае».
-3. Выберите режим захвата и нажмите «Старт».
+## Quick start
 
-Все настройки хранятся в `%APPDATA%\FPSOverlay\config.json`.
+1. Run `FOD.exe` as administrator (required for ETW and sensor access).
+2. On first launch, SmartScreen may appear: **More info** → **Run anyway**.
+3. Choose a capture mode and press **Start**.
 
-## Режимы захвата
+All settings are stored in `%APPDATA%\FPSOverlay\config.json`.
 
-| Режим | Описание |
+## Capture modes
+
+| Mode | Description |
 |---|---|
-| **Одно приложение** | PresentMon получает `--process_name <exe>`. Имя выбирается из списка или вводится вручную; в списке показываются настоящие иконки приложений. |
-| **Все окна** | PresentMon работает без фильтра процесса. FPS/FRAME/1% low считаются по всем показам системы. 0.1% low считается по самому активному приложению, чтобы редкие окна и рабочий стол не занижали значение. |
+| **Single application** | PresentMon receives `--process_name <exe>`. The process can be picked from a list or entered manually; the list shows real application icons. |
+| **All windows** | PresentMon runs without a process filter. FPS/FRAME/1% low are calculated across all system presents. 0.1% low is calculated from the most active application so rare windows and the desktop do not lower the value. |
 
-## Страницы приложения
+## Application pages
 
-- **Обзор** — статус захвата, живые плитки FPS/FRAME/1%/0.1%, карточки
-  CPU/GPU/RAM/VRAM и график динамики FPS за 60 секунд.
-- **Захват** — поиск и выбор процесса, режим «Одно приложение»/«Все окна»,
-  старт/стоп ETW, быстрый запуск последней цели, горячие клавиши и журнал.
-- **Видеопамять** — контроль видеопамяти: сводка, порог, таблица процессов,
-  «Убить», «Заблокировать…/Разблокировать» (IFEO), «Следить» и список
-  заблокированных.
-- **Оверлей** — вид оверлея, живой предпросмотр на игровом/тёмном/светлом
-  фоне, шрифт 8–28, прозрачность фона, цвета и тумблеры блоков, надписи,
-  положение и клавиши.
-- **Графики** — окна загрузки CPU и график FPS с диапазоном
-  «Выкл / 1 мин / 5 мин / 15 мин / сеанс», список окон с FPS в режиме
-  «Все окна».
-- **WiN** — ОС и сборка, материнская плата и BIOS, CPU (ядра/потоки, частота,
-  сокет), GPU и iGPU, RAM (объём, плашки, слоты, модель и частота) и
-  накопители с типом NVMe SSD / SATA SSD / HDD / USB.
+- **Overview** — capture status, live FPS/FRAME/1%/0.1% tiles, CPU/GPU/RAM/VRAM
+  cards and a 60-second FPS history graph.
+- **Capture** — process search and selection, Single application/All windows
+  mode, ETW start/stop, quick relaunch of the last target, hotkeys and the
+  session event log.
+- **Video Memory** — VRAM control: summary, threshold, process table, Kill,
+  Block…/Unblock (IFEO), Watch and the list of blocked applications.
+- **Overlay** — overlay layout, live preview on a game/dark/light background,
+  font size 8–28, background transparency, colors and block toggles, labels,
+  position and hotkeys.
+- **Graphs** — CPU load windows and an FPS graph with
+  Off / 1 min / 5 min / 15 min / session ranges, plus a per-window FPS list in
+  All windows mode.
+- **WiN** — OS and build, motherboard and BIOS, CPU (cores/threads, clock,
+  socket), GPU and iGPU, RAM (capacity, modules, slots, model and speed) and
+  storage with NVMe SSD / SATA SSD / HDD / USB type detection.
 
-## Видеопамять
+## Video Memory
 
-Страница открывается из бокового меню, кнопкой в шапке или по **Ctrl+Alt+V**.
+Open the page from the sidebar, the header button or with **Ctrl+Alt+V**.
 
-Данные берутся из системных счётчиков Windows:
+Data comes from Windows performance counters:
 
-- `\GPU Process Memory(*)\Dedicated Usage` — по процессам;
-- `\GPU Adapter Memory(*)\Dedicated Usage` — фактически занято адаптером;
-- свободно = объём VRAM − занято.
+- `\GPU Process Memory(*)\Dedicated Usage` — per process;
+- `\GPU Adapter Memory(*)\Dedicated Usage` — actually used by the adapter;
+- free = VRAM capacity − used.
 
-Сверху — три карточки: занято, свободно и сколько процессов выше порога.
-В таблице: иконка и имя процесса, PID, путь к exe, МБ видеопамяти и управление.
-Процессы выше порога (по умолчанию 300 МБ) подсвечены красным. Обрезанный путь
-и имя показывают полный текст во всплывающей подсказке при наведении и с
-клавиатуры.
+The top row contains three cards: used, free and the number of processes above
+the threshold. The table shows a process icon and name, PID, executable path,
+VRAM in MB and actions. Processes above the threshold (300 MB by default) are
+highlighted in red. Truncated paths and process names show the full text in a
+tooltip on hover and keyboard focus.
 
-Режимы сбора:
+Collection modes:
 
-- **Снимок** — один опрос по кнопке «Обновить», без фоновой нагрузки.
-- **Авто** — опрос раз в 7 секунд в отдельном потоке. Может влиять на FPS,
-  поэтому включайте только при необходимости.
+- **Snapshot** — a single poll on the Refresh button, with no background load.
+- **Auto** — a poll every 7 seconds in a separate thread. It may affect FPS, so
+  enable it only when needed.
 
-Кнопка «Убить» завершает процесс через `TerminateProcess` и всегда сначала
-спрашивает подтверждение. Системные процессы (`dwm.exe`, `csrss.exe`,
-`explorer.exe`, `svchost.exe` и подобные) и файлы из папки Windows защищены:
-кнопка неактивна, подсказка объясняет причину. Неизвестный путь к exe также
-запрещает действия.
+**Kill** terminates a process via `TerminateProcess` and always asks for
+confirmation first. System processes (`dwm.exe`, `csrss.exe`, `explorer.exe`,
+`svchost.exe` and similar) and files in the Windows folder are protected: the
+button is disabled and a tooltip explains why. An unknown executable path also
+disables the actions.
 
-Кнопка «Заблокировать…» пишет правило в
-`HKLM\...\Image File Execution Options\<exe>` только после подтверждения с
-описанием последствий. `Debugger` указывает на `FOD.exe --ifeo-block`, поэтому
-процесс не запустится вообще — ни вручную, ни из автозагрузки, ни через
-лаунчер. В ветку пишутся маркеры `FodBlocked`/`FodTarget`, чтобы FOD показывал
-и снимал только свои блокировки. Кнопка «Разблокировать» удаляет ветку.
+**Block…** writes a rule to
+`HKLM\...\Image File Execution Options\<exe>` only after a confirmation dialog
+that describes the consequences. `Debugger` points to
+`FOD.exe --ifeo-block`, so the process will not start at all — not manually, not
+from autostart and not through a launcher. The rule is marked with
+`FodBlocked`/`FodTarget` so FOD only shows and removes its own blocks.
+**Unblock** deletes the rule.
 
-> **Важно:** IFEO требует прав администратора. Без них кнопка неактивна.
-> Блокировать файлы из папки Windows и системные процессы запрещено.
-> Службы этим механизмом не отключаются. Блокировка не даст процессу
-> запуститься вообще — применяйте её только к пользовательским приложениям.
+> **Important:** IFEO requires administrator rights. Without them the button is
+> disabled. Blocking Windows files and system processes is prohibited. Services
+> are not disabled by this mechanism. A block prevents the process from starting
+> at all — use it only for user applications.
 
-Чекбокс «Следить» запоминает имя процесса (не PID) в `config.json`. Фоновый
-сторож раз в 10 секунд читает видеопамять и, если сумма по процессам с этим
-именем выше порога, завершает их. В оверлее появляется уведомление, например
-`game.exe убит (1.2 ГБ видеопамяти)`.
+The **Watch** checkbox stores the process name (not PID) in `config.json`. A
+background watcher reads VRAM every 10 seconds and terminates matching processes
+when their total exceeds the threshold. The overlay shows a notification such as
+`game.exe killed (1.2 GB of VRAM)`.
 
-## Горячие клавиши
+## Hotkeys
 
-| Комбинация | Действие |
+| Shortcut | Action |
 |---|---|
-| `Ctrl+Alt+F` | Показать/скрыть оверлей |
-| `Ctrl+Alt+M` | Режим перемещения; «Готово» сохраняет позицию |
-| `Ctrl+Alt+V` | Открыть страницу «Видеопамять» |
+| `Ctrl+Alt+F` | Show/hide the overlay |
+| `Ctrl+Alt+M` | Move mode; **Done** saves the position |
+| `Ctrl+Alt+V` | Open the Video Memory page |
 
-## Сборка из исходников
+## Build from source
 
-Требования:
+Requirements:
 
 - Windows 10/11 x64;
 - Rust 1.85+ (edition 2024);
-- .NET 10 SDK — только если нужно пересобрать helper `FOD.Sensors.exe`.
+- .NET 10 SDK — only if you need to rebuild the `FOD.Sensors.exe` helper.
 
-В репозитории уже лежат готовые бинарники, которые вшиваются в приложение через
-`include_bytes!`:
+The repository already contains the prebuilt binaries that are embedded into the
+application via `include_bytes!`:
 
 - `bin/PresentMon.exe`;
 - `sensors/FodSensors/publish/FOD.Sensors.exe`;
 - `sensors/FodSensors/lib/LibreHardwareMonitorLib.dll`.
 
-Сборка приложения:
+Build the application:
 
 ```powershell
 cargo build --release --bin fps_overlay_rs
 ```
 
-Готовый файл: `target/release/fps_overlay_rs.exe`. Его можно переименовать в
-`FOD.exe`.
+The output is `target/release/fps_overlay_rs.exe`; rename it to `FOD.exe` if
+needed.
 
-Пересборка helper'а (необязательно):
+Rebuild the helper (optional):
 
 ```powershell
 dotnet publish sensors/FodSensors/FodSensors.csproj -c Release -r win-x64 `
@@ -143,19 +148,20 @@ dotnet publish sensors/FodSensors/FodSensors.csproj -c Release -r win-x64 `
   -o sensors/FodSensors/publish
 ```
 
-## Примечания
+## Notes
 
-- Для части датчиков (например, температуры CPU на AMD) нужен установленный
-  драйвер [PawnIO](https://pawnio.eu) 2.2+. Антивирус или античит могут
-  блокировать драйвер — тогда температура покажет «н/д°C».
-- PresentMon и FOD.Sensors встроены в `FOD.exe` и распаковываются в `%TEMP%`
-  при первом запуске.
-- Приложение не инжектит код в игры и не использует хуки.
+- Some sensors (for example, AMD CPU temperature) require the
+  [PawnIO](https://pawnio.eu) 2.2+ driver to be installed. Antivirus or
+  anti-cheat software may block the driver; in that case the temperature is
+  shown as `n/a°C`.
+- PresentMon and FOD.Sensors are embedded in `FOD.exe` and extracted to `%TEMP%`
+  on first launch.
+- The application does not inject code into games and does not use hooks.
 
-## Лицензия
+## License
 
-Код проекта распространяется по лицензии [MIT](LICENSE).
+The project source code is distributed under the [MIT](LICENSE) license.
 
-Сторонние компоненты распространяются по своим лицензиям — см.
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Segoe UI не входит в поставку
-и загружается из системной папки Windows.
+Third-party components are distributed under their own licenses — see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Segoe UI is not included and is
+loaded from the Windows system font folder.

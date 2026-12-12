@@ -68,12 +68,12 @@ pub struct Config {
     pub process: String,
     pub font_size: i32,
     pub color: String,
-    /// Индивидуальные цвета блоков. Пустая строка — использовать общий `color`.
+    /// Per-block colors. An empty string means the shared `color` is used.
     pub color_cpu: String,
     pub color_gpu: String,
     pub color_ram: String,
     pub color_vram: String,
-    /// Один цвет для всего оверлея: индивидуальные цвета игнорируются.
+    /// Single color for the entire overlay: per-block colors are ignored.
     #[serde(default = "default_true")]
     pub unified_color: bool,
     pub opacity: i32,
@@ -94,7 +94,7 @@ pub struct Config {
     pub show_gpu_hotspot: bool,
     pub show_cpu_mhz: bool,
     pub show_gpu_mhz: bool,
-    /// Старое общее питание CPU/GPU. Оставлено для миграции конфигов 1.7.
+    /// Legacy shared CPU/GPU power toggle. Kept for migrating 1.7 configs.
     pub show_power: bool,
     #[serde(default = "default_true")]
     pub show_cpu_power: bool,
@@ -103,19 +103,19 @@ pub struct Config {
     pub show_vram: bool,
     pub show_graph_logical: bool,
     pub show_graph_physical: bool,
-    /// Диапазон живых графиков: off | 1m | 5m | 15m.
+    /// Live graph range: off | 1m | 5m | 15m.
     pub graph_range: String,
     pub graph_logical: GraphWindowConfig,
     pub graph_physical: GraphWindowConfig,
     pub overlay_mode: String,
-    /// Вид оверлея: classic | panel | compact.
+    /// Overlay layout: classic | panel | compact.
     pub overlay_style: String,
     pub manual_labels: HashMap<String, String>,
-    /// Порог подсветки и автоубийства для панели «Видеопамять», МБ.
+    /// Highlight and auto-kill threshold for the Video Memory page, MB.
     pub vram_threshold_mb: i32,
-    /// Фоновое автообновление таблицы видеопамяти.
+    /// Background auto-refresh for the video memory table.
     pub vram_auto_refresh: bool,
-    /// Имена процессов, за которыми следит фоновый сторож.
+    /// Process names watched by the background watcher.
     pub watch_processes: Vec<String>,
 }
 
@@ -179,8 +179,8 @@ impl Config {
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
             return Self::default();
         };
-        // 1.8: питание разделено на CPU/GPU, хотспот получил отдельный тумблер.
-        // Старые конфиги не содержат новых ключей — переносим значения из 1.7.
+        // 1.8: power was split into CPU/GPU and hot spot got its own toggle.
+        // Old configs do not contain the new keys — carry values over from 1.7.
         if let Some(object) = value.as_object_mut() {
             let legacy_power = object
                 .get("show_power")
@@ -289,7 +289,7 @@ impl Config {
         self.overlay_mode == "manual"
     }
 
-    /// Итоговый цвет блока: общий, если включён единый цвет или свой не задан.
+    /// Final block color: shared when unified color is on or no custom color is set.
     pub fn color_hex(&self, key: &str) -> String {
         let global =
             normalize_hex_color(&self.color).unwrap_or_else(|| DEFAULT_COLOR.to_owned());
