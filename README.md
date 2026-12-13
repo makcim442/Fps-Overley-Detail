@@ -1,4 +1,4 @@
-# Fps Overlay Deteil
+# Fps Overlay Detail
 
 A lightweight FPS overlay and hardware diagnostics dashboard for Windows: frame
 times, 1% and 0.1% lows, CPU/GPU load and temperatures, VRAM, power draw and
