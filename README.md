@@ -143,6 +143,7 @@ Rebuild the helper (optional):
 ```powershell
 dotnet publish sensors/FodSensors/FodSensors.csproj -c Release -r win-x64 `
   --self-contained true -p:PublishSingleFile=true `
+  -p:EnableCompressionInSingleFile=true `
   -o sensors/FodSensors/publish
 ```
 

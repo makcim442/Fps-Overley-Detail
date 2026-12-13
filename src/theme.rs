@@ -987,6 +987,40 @@ pub fn chip_color(ui: &mut Ui, label: &str, on: &mut bool, color: Color32) -> bo
     }
 }
 
+/// Chip for a sub-metric whose sensor may not exist on this GPU.
+/// Missing sensors are shown as a disabled "нет данных" chip instead of a toggle.
+pub fn chip_color_available(
+    ui: &mut Ui,
+    label: &str,
+    on: &mut bool,
+    color: Color32,
+    available: bool,
+) -> bool {
+    if available {
+        return chip_color(ui, label, on, color);
+    }
+    let text = "нет данных";
+    let width = (text.chars().count() as f32 * 5.4 + 12.0).max(31.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 19.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(5), CARD3);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, with_alpha(BORDER, 70)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::new(8.0, FontFamily::Monospace),
+        FAINT,
+    );
+    let _ = response.on_hover_text("Датчик недоступен");
+    false
+}
+
 // ---------------------------------------------------------------------------
 // Metrics and hardware
 // ---------------------------------------------------------------------------

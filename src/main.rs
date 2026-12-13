@@ -1,4 +1,4 @@
-﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
 mod hotkeys;
@@ -26,7 +26,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sysinfo::{ProcessesToUpdate, System};
 
 use config::{
-    default_label, hex_to_rgb, validate_label, Config, GraphWindowConfig, LABEL_HINTS, LABEL_KEYS,
+    default_label, hex_to_rgb, validate_label, Config, GraphWindowConfig, OverlayVisibility,
+    LABEL_HINTS, LABEL_KEYS,
 };
 use hotkeys::{HotkeyAction, Hotkeys};
 use presentmon::{find_presentmon, Metrics, PmEvent, PresentMonRunner, StatusKind};
@@ -390,10 +391,13 @@ struct OverlayData {
     cpu_mhz: Option<f32>,
     cpu_mhz_max: Option<f32>,
     gpu_clock: Option<f32>,
+    gpu_memory_clock: Option<f32>,
     cpu_power: Option<f32>,
     gpu_power: Option<f32>,
+    gpu_voltage: Option<f32>,
     vram_used: Option<f32>,
     vram_total: Option<f32>,
+    vram_temp: Option<f32>,
     ram_used_gb: f64,
     ram_total_gb: f64,
     cpu_name: String,
@@ -401,7 +405,6 @@ struct OverlayData {
     ram_name: String,
     ram_speed_mhz: u32,
     fps_label: String,
-    frame_label: String,
     low1_label: String,
     low01_label: String,
     watch_line: Option<String>,
@@ -1414,6 +1417,16 @@ impl FpsOverlayApp {
                 .filter(|v| *v > 0.0)
                 .map(|v| format!("{:.0} Вт", v))
         }
+        fn voltage_text(value: Option<f32>) -> Option<String> {
+            value
+                .filter(|v| *v > 0.0)
+                .map(|v| format!("{:.2} В", v))
+        }
+        fn vram_mhz_text(value: Option<f32>) -> Option<String> {
+            value
+                .filter(|v| *v > 0.0)
+                .map(|v| format!("{:.0} МГц", v))
+        }
         fn vram_text(used: Option<f32>, total: Option<f32>) -> Option<(String, Option<f32>)> {
             match (used, total) {
                 (Some(u), Some(t)) if t > 0.0 => Some((
@@ -1446,6 +1459,7 @@ impl FpsOverlayApp {
         }
 
         let manual = self.cfg.manual_mode();
+        let vis = self.cfg.overlay_visibility();
         let fresh = self.sensor_state.fresh();
         let live = self.capture_active && self.fps > 0.0;
         let demo = preview && !live;
@@ -1454,8 +1468,18 @@ impl FpsOverlayApp {
         let mut gpu_temp = if fresh { self.sensor_state.gpu_temp_c } else { None };
         let mut hotspot = if fresh { self.sensor_state.gpu_hotspot_c } else { None };
         let mut gpu_clock = if fresh { self.sensor_state.gpu_clock_mhz } else { None };
+        let mut gpu_memory_clock = if fresh {
+            self.sensor_state.gpu_memory_clock_mhz
+        } else {
+            None
+        };
         let mut cpu_power = if fresh { self.sensor_state.cpu_power_w } else { None };
         let mut gpu_power = if fresh { self.sensor_state.gpu_power_w } else { None };
+        let mut gpu_voltage = if fresh {
+            self.sensor_state.gpu_voltage_v
+        } else {
+            None
+        };
         let mut vram_used = if fresh {
             self.sensor_state.gpu_vram_used_mb
         } else {
@@ -1463,6 +1487,11 @@ impl FpsOverlayApp {
         };
         let mut vram_total = if fresh {
             self.sensor_state.gpu_vram_total_mb
+        } else {
+            None
+        };
+        let mut vram_temp = if fresh {
+            self.sensor_state.gpu_vram_temp_c
         } else {
             None
         };
@@ -1475,10 +1504,13 @@ impl FpsOverlayApp {
             gpu_temp = gpu_temp.or(Some(36.0));
             hotspot = hotspot.or(Some(38.0));
             gpu_clock = gpu_clock.or(Some(2473.0));
+            gpu_memory_clock = gpu_memory_clock.or(Some(2500.0));
             cpu_power = cpu_power.or(Some(66.0));
             gpu_power = gpu_power.or(Some(36.0));
+            gpu_voltage = gpu_voltage.or(Some(0.95));
             vram_used = vram_used.or(Some(5.2 * 1024.0));
             vram_total = vram_total.or(Some(8.0 * 1024.0));
+            vram_temp = vram_temp.or(Some(62.0));
             cpu_mhz = cpu_mhz.or(Some(4675.0));
             cpu_mhz_max = cpu_mhz_max.or(Some(4824.0));
             gpu_usage = gpu_usage.or(Some(23.0));
@@ -1638,7 +1670,7 @@ impl FpsOverlayApp {
         }
 
         if fps > 0.0 {
-            if self.cfg.show_cpu {
+            if vis.cpu {
                 lines.push(
                     OverlayLine::new(base * 0.55)
                         .add(format!("{:<4} ", "CPU"), cpu_accent, base)
@@ -1646,7 +1678,7 @@ impl FpsOverlayApp {
                         .right(load_text(Some(cpu_load)), cpu_accent, base),
                 );
                 let mut details = Vec::new();
-                if self.cfg.show_cpu_temp {
+                if vis.cpu_temp {
                     push_detail(
                         &mut details,
                         temp_text(cpu_temp),
@@ -1659,7 +1691,7 @@ impl FpsOverlayApp {
                         separator_color(cpu_base),
                     );
                 }
-                if self.cfg.show_cpu_mhz {
+                if vis.cpu_mhz {
                     push_detail(
                         &mut details,
                         cpu_mhz_text(cpu_mhz, cpu_mhz_max),
@@ -1672,7 +1704,7 @@ impl FpsOverlayApp {
                         separator_color(cpu_base),
                     );
                 }
-                if self.cfg.show_cpu_power {
+                if vis.cpu_power {
                     if let Some(power) = power_text(cpu_power) {
                         push_detail(
                             &mut details,
@@ -1693,7 +1725,7 @@ impl FpsOverlayApp {
                 }
             }
 
-            if self.cfg.show_gpu {
+            if vis.gpu {
                 lines.push(
                     OverlayLine::new(base * 0.34)
                         .add(format!("{:<4} ", "GPU"), gpu_accent, base)
@@ -1705,7 +1737,7 @@ impl FpsOverlayApp {
                         ),
                 );
                 let mut details = Vec::new();
-                if self.cfg.show_gpu_temp {
+                if vis.gpu_temp {
                     push_detail(
                         &mut details,
                         temp_text(gpu_temp),
@@ -1718,7 +1750,7 @@ impl FpsOverlayApp {
                         separator_color(gpu_base),
                     );
                 }
-                if self.cfg.show_gpu_hotspot {
+                if vis.gpu_hotspot {
                     push_detail(
                         &mut details,
                         format!("hotspot {}", temp_text(hotspot)),
@@ -1731,7 +1763,7 @@ impl FpsOverlayApp {
                         separator_color(gpu_base),
                     );
                 }
-                if self.cfg.show_gpu_mhz {
+                if vis.gpu_mhz {
                     push_detail(
                         &mut details,
                         mhz_text(gpu_clock),
@@ -1744,11 +1776,22 @@ impl FpsOverlayApp {
                         separator_color(gpu_base),
                     );
                 }
-                if self.cfg.show_gpu_power {
+                if vis.gpu_power {
                     if let Some(power) = power_text(gpu_power) {
                         push_detail(
                             &mut details,
                             power,
+                            detail_color(gpu_base),
+                            detail_size,
+                            separator_color(gpu_base),
+                        );
+                    }
+                }
+                if vis.gpu_voltage {
+                    if let Some(voltage) = voltage_text(gpu_voltage) {
+                        push_detail(
+                            &mut details,
+                            voltage,
                             detail_color(gpu_base),
                             detail_size,
                             separator_color(gpu_base),
@@ -1765,13 +1808,24 @@ impl FpsOverlayApp {
                 }
             }
 
-            if self.cfg.show_vram {
+            if vis.vram {
                 let vram = vram_text(vram_used, vram_total);
-                let right = match &vram {
+                let mut right = match &vram {
                     Some((text, Some(percent))) => format!("{} · {:.0}%", text, percent),
                     Some((text, None)) => text.clone(),
                     None => "н/д".to_owned(),
                 };
+                if vis.vram_temp {
+                    if let Some(temp) = vram_temp.filter(|v| *v > 0.0) {
+                        right.push_str(&format!(" · {temp:.0}°C"));
+                    }
+                }
+                if vis.vram_mhz {
+                    if let Some(text) = vram_mhz_text(gpu_memory_clock) {
+                        right.push_str(" · ");
+                        right.push_str(&text);
+                    }
+                }
                 let has_vram = vram.is_some();
                 let mut line = OverlayLine::new(base * 0.3)
                     .add(format!("{:<4} ", "VRAM"), vram_accent, base);
@@ -1785,7 +1839,7 @@ impl FpsOverlayApp {
                 ));
             }
 
-            if self.cfg.show_ram {
+            if vis.ram {
                 let mut line = OverlayLine::new(base * 0.2)
                     .add(format!("{:<4} ", "RAM"), ram_accent, base);
                 if !ram_name.trim().is_empty() {
@@ -1837,8 +1891,18 @@ impl FpsOverlayApp {
         let mut gpu_temp = if fresh { self.sensor_state.gpu_temp_c } else { None };
         let mut hotspot = if fresh { self.sensor_state.gpu_hotspot_c } else { None };
         let mut gpu_clock = if fresh { self.sensor_state.gpu_clock_mhz } else { None };
+        let mut gpu_memory_clock = if fresh {
+            self.sensor_state.gpu_memory_clock_mhz
+        } else {
+            None
+        };
         let mut cpu_power = if fresh { self.sensor_state.cpu_power_w } else { None };
         let mut gpu_power = if fresh { self.sensor_state.gpu_power_w } else { None };
+        let mut gpu_voltage = if fresh {
+            self.sensor_state.gpu_voltage_v
+        } else {
+            None
+        };
         let mut vram_used = if fresh {
             self.sensor_state.gpu_vram_used_mb
         } else {
@@ -1846,6 +1910,11 @@ impl FpsOverlayApp {
         };
         let mut vram_total = if fresh {
             self.sensor_state.gpu_vram_total_mb
+        } else {
+            None
+        };
+        let mut vram_temp = if fresh {
+            self.sensor_state.gpu_vram_temp_c
         } else {
             None
         };
@@ -1858,10 +1927,13 @@ impl FpsOverlayApp {
             gpu_temp = gpu_temp.or(Some(35.0));
             hotspot = hotspot.or(Some(37.0));
             gpu_clock = gpu_clock.or(Some(2491.0));
+            gpu_memory_clock = gpu_memory_clock.or(Some(2500.0));
             cpu_power = cpu_power.or(Some(68.0));
             gpu_power = gpu_power.or(Some(37.0));
+            gpu_voltage = gpu_voltage.or(Some(0.95));
             vram_used = vram_used.or(Some(4.5 * 1024.0));
             vram_total = vram_total.or(Some(8.0 * 1024.0));
+            vram_temp = vram_temp.or(Some(60.0));
             cpu_mhz = cpu_mhz.or(Some(4707.0));
             cpu_mhz_max = cpu_mhz_max.or(Some(4826.0));
             gpu_load = gpu_load.or(Some(15.0));
@@ -1962,8 +2034,11 @@ impl FpsOverlayApp {
             gpu_clock,
             cpu_power,
             gpu_power,
+            gpu_voltage,
+            gpu_memory_clock,
             vram_used,
             vram_total,
+            vram_temp,
             ram_used_gb,
             ram_total_gb,
             cpu_name,
@@ -1971,7 +2046,6 @@ impl FpsOverlayApp {
             ram_name,
             ram_speed_mhz,
             fps_label: label("fps", "FPS"),
-            frame_label: label("frame", "FRAME"),
             low1_label: label("low", "1% LOW"),
             low01_label: label("low01", "0.1% LOW"),
             watch_line: self.vram_watch_line(preview),
@@ -1982,14 +2056,12 @@ impl FpsOverlayApp {
     fn estimate_overlay_size(&self) -> Vec2 {
         match self.overlay_style() {
             OverlayStyle::Panel => {
-                let mut size = panel_overlay_size(self.overlay_scale());
-                size.y += self.overlay_extra_height(OverlayStyle::Panel);
-                return size;
+                let scale = self.overlay_scale();
+                return Vec2::new(560.0 * scale, 780.0 * scale);
             }
             OverlayStyle::Compact => {
-                let mut size = compact_overlay_size(self.overlay_scale());
-                size.y += self.overlay_extra_height(OverlayStyle::Compact);
-                return size;
+                let scale = self.overlay_scale();
+                return Vec2::new(780.0 * scale, 190.0 * scale);
             }
             OverlayStyle::Classic => {}
         }
@@ -3923,7 +3995,7 @@ impl FpsOverlayApp {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "«Панель» и «Компактный» используют собственный макет и акценты; тумблеры блоков и цвета действуют на классический вид.",
+                    "Тумблеры блоков, подметрик и цвета действуют на все три вида: классический, панель и компактный.",
                 )
                 .size(9.0)
                 .color(theme::MUTED),
@@ -4192,6 +4264,12 @@ impl FpsOverlayApp {
             None
         };
         let power = if fresh { self.sensor_state.gpu_power_w } else { None };
+        let voltage = if fresh {
+            self.sensor_state.gpu_voltage_v
+        } else {
+            None
+        };
+        let voltage_available = self.sensor_state.gpu_voltage_v.is_some();
         let mut live = self
             .gpu_usage
             .map(|value| format!("{value:.0}%"))
@@ -4208,11 +4286,15 @@ impl FpsOverlayApp {
         if let Some(value) = power {
             live.push_str(&format!(" · {value:.0} Вт"));
         }
+        if let Some(value) = voltage {
+            live.push_str(&format!(" · {value:.2} В"));
+        }
         let mut show = self.cfg.show_gpu;
         let mut show_temp = self.cfg.show_gpu_temp;
         let mut show_hotspot = self.cfg.show_gpu_hotspot;
         let mut show_mhz = self.cfg.show_gpu_mhz;
         let mut show_power = self.cfg.show_gpu_power;
+        let mut show_voltage = self.cfg.show_gpu_voltage;
         let mut color = self.cfg_color("gpu");
         let (action, chips) = theme::comp_card(
             ui,
@@ -4229,6 +4311,13 @@ impl FpsOverlayApp {
                     changed |= theme::chip_color(ui, "Hotspot", &mut show_hotspot, color);
                     changed |= theme::chip_color(ui, "МГц", &mut show_mhz, color);
                     changed |= theme::chip_color(ui, "Вт", &mut show_power, color);
+                    changed |= theme::chip_color_available(
+                        ui,
+                        "В",
+                        &mut show_voltage,
+                        color,
+                        voltage_available,
+                    );
                 });
                 changed
             },
@@ -4249,6 +4338,7 @@ impl FpsOverlayApp {
             self.cfg.show_gpu_hotspot = show_hotspot;
             self.cfg.show_gpu_mhz = show_mhz;
             self.cfg.show_gpu_power = show_power;
+            self.cfg.show_gpu_voltage = show_voltage;
             changed = true;
         }
         changed
@@ -4308,7 +4398,19 @@ impl FpsOverlayApp {
         } else {
             None
         };
-        let live = match (used, total) {
+        let temp = if fresh {
+            self.sensor_state.gpu_vram_temp_c
+        } else {
+            None
+        };
+        let clock = if fresh {
+            self.sensor_state.gpu_memory_clock_mhz
+        } else {
+            None
+        };
+        let temp_available = self.sensor_state.gpu_vram_temp_c.is_some();
+        let clock_available = self.sensor_state.gpu_memory_clock_mhz.is_some();
+        let mut live = match (used, total) {
             (Some(used), Some(total)) if total > 0.0 => format!(
                 "{:.0}% · {:.1} / {:.1} ГБ",
                 used / total * 100.0,
@@ -4318,22 +4420,43 @@ impl FpsOverlayApp {
             (_, Some(total)) if total > 0.0 => format!("{:.1} ГБ", total / 1024.0),
             _ => "н/д".to_owned(),
         };
+        if let Some(value) = temp {
+            live.push_str(&format!(" · {value:.0}°C"));
+        }
+        if let Some(value) = clock {
+            live.push_str(&format!(" · {value:.0} МГц"));
+        }
         let mut show = self.cfg.show_vram;
+        let mut show_temp = self.cfg.show_vram_temp;
+        let mut show_mhz = self.cfg.show_vram_mhz;
         let mut color = self.cfg_color("vram");
-        let (action, _) = theme::comp_card(
+        let (action, chips) = theme::comp_card(
             ui,
             "VRAM",
             "Видеопамять",
             &live,
             &mut color,
             &mut show,
-            |ui, _color| {
-                ui.label(
-                    RichText::new("загрузка и объём · без подметрик")
-                        .size(8.0)
-                        .color(FAINT),
-                );
-                false
+            |ui, color| {
+                let mut changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    changed |= theme::chip_color_available(
+                        ui,
+                        "°C",
+                        &mut show_temp,
+                        color,
+                        temp_available,
+                    );
+                    changed |= theme::chip_color_available(
+                        ui,
+                        "МГц",
+                        &mut show_mhz,
+                        color,
+                        clock_available,
+                    );
+                });
+                changed
             },
         );
         let mut changed = false;
@@ -4345,6 +4468,11 @@ impl FpsOverlayApp {
         }
         if action.toggled {
             self.cfg.show_vram = show;
+            changed = true;
+        }
+        if chips {
+            self.cfg.show_vram_temp = show_temp;
+            self.cfg.show_vram_mhz = show_mhz;
             changed = true;
         }
         changed
@@ -4587,6 +4715,8 @@ impl FpsOverlayApp {
         let opacity = self.cfg.opacity as f32 / 100.0;
         let style = self.overlay_style();
         let base = self.cfg.font_size as f32;
+        let vis = self.cfg.overlay_visibility();
+        let data = self.overlay_data(true);
         let available = (ui.available_width() - 26.0).max(40.0);
         let max_height = match style {
             OverlayStyle::Panel => 340.0,
@@ -4615,8 +4745,12 @@ impl FpsOverlayApp {
             }
             _ => {
                 let natural = match style {
-                    OverlayStyle::Panel => panel_overlay_size(self.overlay_scale()),
-                    _ => compact_overlay_size(self.overlay_scale()),
+                    OverlayStyle::Panel => {
+                        panel_geometry(ui.painter(), self.overlay_scale(), &data, &vis)
+                            .size(self.overlay_scale())
+                    }
+                    _ => compact_geometry(ui.painter(), self.overlay_scale(), &data, &vis)
+                        .size(self.overlay_scale()),
                 };
                 let fit = (available / natural.x)
                     .min(max_height / natural.y)
@@ -4758,23 +4892,22 @@ impl FpsOverlayApp {
         } else {
             let scale = self.overlay_scale();
             let natural = match style {
-                OverlayStyle::Panel => panel_overlay_size(scale),
-                _ => compact_overlay_size(scale),
+                OverlayStyle::Panel => {
+                    panel_geometry(&painter, scale, &data, &vis).size(scale)
+                }
+                _ => compact_geometry(&painter, scale, &data, &vis).size(scale),
             };
             let fit = (available / natural.x)
                 .min(max_height / natural.y)
                 .min(1.0);
             let draw_scale = scale * fit;
-            let size = match style {
-                OverlayStyle::Panel => panel_overlay_size(draw_scale),
-                _ => compact_overlay_size(draw_scale),
-            };
-            let origin = egui::pos2(
-                backdrop.center().x - size.x / 2.0,
-                backdrop.center().y - size.y / 2.0,
-            );
-            let data = self.overlay_data(true);
             if style == OverlayStyle::Panel {
+                let geometry = panel_geometry(&painter, draw_scale, &data, &vis);
+                let size = geometry.size(draw_scale);
+                let origin = egui::pos2(
+                    backdrop.center().x - size.x / 2.0,
+                    backdrop.center().y - size.y / 2.0,
+                );
                 paint_panel_overlay(
                     &painter,
                     origin,
@@ -4783,8 +4916,16 @@ impl FpsOverlayApp {
                     opacity,
                     &self.frame_history,
                     true,
+                    &vis,
+                    &geometry,
                 );
             } else {
+                let geometry = compact_geometry(&painter, draw_scale, &data, &vis);
+                let size = geometry.size(draw_scale);
+                let origin = egui::pos2(
+                    backdrop.center().x - size.x / 2.0,
+                    backdrop.center().y - size.y / 2.0,
+                );
                 paint_compact_overlay(
                     &painter,
                     origin,
@@ -4793,6 +4934,8 @@ impl FpsOverlayApp {
                     opacity,
                     &self.frame_history,
                     true,
+                    &vis,
+                    &geometry,
                 );
             }
         }
@@ -5397,6 +5540,7 @@ impl FpsOverlayApp {
         let origin = ui.max_rect().min;
         let scale = self.overlay_scale();
         let data = self.overlay_data(false);
+        let vis = self.cfg.overlay_visibility();
         let extra = self.overlay_extra_height(style);
         let notice_height = if style != OverlayStyle::Classic && data.notice.is_some() {
             27.0 * scale
@@ -5405,6 +5549,8 @@ impl FpsOverlayApp {
         };
         let content_origin = origin + Vec2::new(0.0, notice_height);
         let mut classic_layout = None;
+        let mut panel_geo = None;
+        let mut compact_geo = None;
         let desired = match style {
             OverlayStyle::Classic => {
                 let pad = overlay_pad(font_size);
@@ -5415,13 +5561,17 @@ impl FpsOverlayApp {
                 size
             }
             OverlayStyle::Panel => {
-                let mut size = panel_overlay_size(scale);
+                let geometry = panel_geometry(ui.painter(), scale, &data, &vis);
+                let mut size = geometry.size(scale);
                 size.y += extra;
+                panel_geo = Some(geometry);
                 size
             }
             OverlayStyle::Compact => {
-                let mut size = compact_overlay_size(scale);
+                let geometry = compact_geometry(ui.painter(), scale, &data, &vis);
+                let mut size = geometry.size(scale);
                 size.y += extra;
+                compact_geo = Some(geometry);
                 size
             }
         };
@@ -5453,22 +5603,34 @@ impl FpsOverlayApp {
             }
         } else {
             let painter = ui.painter();
+            let panel_height = panel_geo
+                .as_ref()
+                .map(|geometry| geometry.height * scale)
+                .unwrap_or(0.0);
+            let compact_height = compact_geo
+                .as_ref()
+                .map(|geometry| geometry.height * scale)
+                .unwrap_or(0.0);
             let base_height = if style == OverlayStyle::Panel {
-                panel_overlay_size(scale).y
+                panel_height
             } else {
-                compact_overlay_size(scale).y
+                compact_height
             };
             if style == OverlayStyle::Panel {
-                paint_panel_overlay(
-                    painter,
-                    content_origin,
-                    scale,
-                    &data,
-                    opacity,
-                    &self.frame_history,
-                    self.demo_force,
-                );
-            } else {
+                if let Some(geometry) = &panel_geo {
+                    paint_panel_overlay(
+                        painter,
+                        content_origin,
+                        scale,
+                        &data,
+                        opacity,
+                        &self.frame_history,
+                        self.demo_force,
+                        &vis,
+                        geometry,
+                    );
+                }
+            } else if let Some(geometry) = &compact_geo {
                 paint_compact_overlay(
                     painter,
                     content_origin,
@@ -5477,6 +5639,8 @@ impl FpsOverlayApp {
                     opacity,
                     &self.frame_history,
                     self.demo_force,
+                    &vis,
+                    geometry,
                 );
             }
             if let Some(text) = &data.notice {
@@ -5522,9 +5686,15 @@ impl FpsOverlayApp {
                 );
                 let pad = Vec2::new(7.0 * scale, 3.0 * scale);
                 let base_height = if style == OverlayStyle::Panel {
-                    panel_overlay_size(scale).y
+                    panel_geo
+                        .as_ref()
+                        .map(|geometry| geometry.height * scale)
+                        .unwrap_or(0.0)
                 } else {
-                    compact_overlay_size(scale).y
+                    compact_geo
+                        .as_ref()
+                        .map(|geometry| geometry.height * scale)
+                        .unwrap_or(0.0)
                 };
                 Some(Rect::from_min_size(
                     egui::pos2(
@@ -6703,12 +6873,605 @@ fn paint_overlay_watch_line(
     painter.galley(rect.min + pad, galley, color);
 }
 
-fn panel_overlay_size(scale: f32) -> Vec2 {
-    Vec2::new(591.0 * scale, 837.0 * scale)
+fn text_w_value(painter: &egui::Painter, text: &str, size: f32, scale: f32) -> f32 {
+    painter
+        .layout_no_wrap(text.to_owned(), style_value_font(size, scale), Color32::WHITE)
+        .size()
+        .x
+        / scale
 }
 
-fn compact_overlay_size(scale: f32) -> Vec2 {
-    Vec2::new(710.0 * scale, 171.0 * scale)
+fn text_w_label(
+    painter: &egui::Painter,
+    text: &str,
+    size: f32,
+    scale: f32,
+    bold: bool,
+) -> f32 {
+    painter
+        .layout_no_wrap(text.to_owned(), style_font(size, scale, bold), Color32::WHITE)
+        .size()
+        .x
+        / scale
+}
+
+fn metric_temp(value: Option<f32>) -> String {
+    value
+        .map(|value| format!("{value:.0}°C"))
+        .unwrap_or_else(|| "н/д".to_owned())
+}
+
+fn metric_mhz(value: Option<f32>) -> String {
+    value
+        .map(|value| format!("{value:.0} МГц"))
+        .unwrap_or_else(|| "н/д МГц".to_owned())
+}
+
+fn metric_power(value: Option<f32>) -> String {
+    value
+        .filter(|value| *value > 0.0)
+        .map(|value| format!("{value:.0} Вт"))
+        .unwrap_or_else(|| "н/д".to_owned())
+}
+
+fn metric_voltage(value: Option<f32>) -> Option<String> {
+    value
+        .filter(|value| *value > 0.0)
+        .map(|value| format!("{value:.2} В"))
+}
+
+fn overlay_cpu_clock_text(average: Option<f32>, maximum: Option<f32>) -> String {
+    match (average, maximum) {
+        (Some(average), Some(maximum)) if (average - maximum).abs() >= 1.0 => {
+            format!("{average:.0} / {maximum:.0} МГц")
+        }
+        (Some(average), _) => format!("{average:.0} МГц"),
+        _ => "н/д МГц".to_owned(),
+    }
+}
+
+fn panel_load_text(value: Option<f32>) -> String {
+    value
+        .map(|value| format!("{value:.0}%"))
+        .unwrap_or_else(|| "н/д".to_owned())
+}
+
+fn panel_cpu_metrics(data: &OverlayData, vis: &OverlayVisibility) -> Option<String> {
+    let mut parts = Vec::new();
+    if vis.cpu_temp {
+        parts.push(metric_temp(data.cpu_temp));
+    }
+    if vis.cpu_mhz {
+        parts.push(overlay_cpu_clock_text(data.cpu_mhz, data.cpu_mhz_max));
+    }
+    if vis.cpu_power {
+        parts.push(metric_power(data.cpu_power));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("  ·  "))
+    }
+}
+
+fn panel_gpu_metrics(data: &OverlayData, vis: &OverlayVisibility) -> Option<String> {
+    let mut parts = Vec::new();
+    if vis.gpu_temp {
+        parts.push(metric_temp(data.gpu_temp));
+    }
+    if vis.gpu_hotspot {
+        parts.push(format!("hotspot {}", metric_temp(data.hotspot)));
+    }
+    if vis.gpu_mhz {
+        parts.push(metric_mhz(data.gpu_clock));
+    }
+    if vis.gpu_power {
+        parts.push(metric_power(data.gpu_power));
+    }
+    if vis.gpu_voltage {
+        if let Some(value) = metric_voltage(data.gpu_voltage) {
+            parts.push(value);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("  ·  "))
+    }
+}
+
+fn panel_vram_text(data: &OverlayData, vis: &OverlayVisibility) -> String {
+    let mut text = match (data.vram_used, data.vram_total) {
+        (Some(used), Some(total)) if total > 0.0 => format!(
+            "{:.1} / {:.1} ГБ · {:.0}%",
+            used / 1024.0,
+            total / 1024.0,
+            used / total * 100.0
+        ),
+        (_, Some(total)) if total > 0.0 => format!("{:.1} ГБ", total / 1024.0),
+        _ => "н/д".to_owned(),
+    };
+    if vis.vram_temp {
+        if let Some(value) = data.vram_temp.filter(|value| *value > 0.0) {
+            text.push_str(&format!(" · {value:.0}°C"));
+        }
+    }
+    if vis.vram_mhz {
+        if let Some(value) = data.gpu_memory_clock.filter(|value| *value > 0.0) {
+            text.push_str(&format!(" · {value:.0} МГц"));
+        }
+    }
+    text
+}
+
+fn panel_ram_text(data: &OverlayData) -> String {
+    if data.ram_total_gb > 0.0 {
+        format!(
+            "{:.1} / {:.0} ГБ · {:.0}%",
+            data.ram_used_gb, data.ram_total_gb, data.ram_load
+        )
+    } else {
+        "н/д".to_owned()
+    }
+}
+
+fn panel_ram_speed(data: &OverlayData) -> String {
+    if !data.ram_name.is_empty() && data.ram_name.chars().all(|ch| ch.is_ascii_digit()) {
+        format!("{} МГц", data.ram_name)
+    } else if data.ram_name.contains("МГц") {
+        data.ram_name.clone()
+    } else if data.ram_speed_mhz > 0 {
+        format!("{} МГц", data.ram_speed_mhz)
+    } else {
+        String::new()
+    }
+}
+
+fn panel_block_height(scale: f32, has_metrics: bool) -> f32 {
+    if has_metrics {
+        86.0 * scale
+    } else {
+        52.0 * scale
+    }
+}
+
+struct PanelGeometry {
+    width: f32,
+    height: f32,
+    cpu_y: Option<f32>,
+    gpu_y: Option<f32>,
+    vram_y: Option<f32>,
+    ram_y: Option<f32>,
+}
+
+impl PanelGeometry {
+    fn size(&self, scale: f32) -> Vec2 {
+        Vec2::new(self.width * scale, self.height * scale)
+    }
+}
+
+fn panel_geometry(
+    painter: &egui::Painter,
+    scale: f32,
+    data: &OverlayData,
+    vis: &OverlayVisibility,
+) -> PanelGeometry {
+    let cpu_metrics = panel_cpu_metrics(data, vis);
+    let gpu_metrics = panel_gpu_metrics(data, vis);
+    let vram_text = panel_vram_text(data, vis);
+    let ram_text = panel_ram_text(data);
+    let ram_speed = panel_ram_speed(data);
+
+    let fps_w = text_w_value(painter, &format!("{:.0}", data.fps), 100.0, scale);
+    let fps_label_w = text_w_label(painter, &data.fps_label, 24.0, scale, false);
+    let frame_w = text_w_value(painter, &format!("{:.1}", data.frame_ms), 44.0, scale)
+        + 26.0
+        + text_w_label(painter, "мс", 20.0, scale, false)
+        + 22.0;
+    let low01_title = if data.low01_label.trim().eq_ignore_ascii_case("0.1% LOW") {
+        format!("{} · фризы", data.low01_label)
+    } else {
+        data.low01_label.clone()
+    };
+    let low1_card_w = text_w_label(painter, &data.low1_label, 15.0, scale, false)
+        .max(text_w_value(painter, &overlay_low_text(data.low1), 42.0, scale))
+        + 32.0;
+    let low01_card_w = text_w_label(painter, &low01_title, 15.0, scale, false)
+        .max(text_w_value(painter, &overlay_low_text(data.low01), 42.0, scale))
+        + 32.0;
+    let mut width = (low1_card_w + low01_card_w + 18.0 + 32.0).max(360.0);
+    width = width.max(22.0 + fps_w + 23.0 + fps_label_w + 22.0);
+    width = width.max(22.0 + frame_w + 22.0);
+    width = width.max(2.0 * 150.0 + 18.0 + 32.0);
+
+    if vis.cpu {
+        let title = 18.0
+            + text_w_label(painter, "CPU", 24.0, scale, true)
+            + 4.0
+            + text_w_label(painter, &data.cpu_name, 24.0, scale, false)
+            + 12.0
+            + text_w_value(painter, &format!("{:.0}%", data.cpu_load), 26.0, scale)
+            + 18.0;
+        width = width.max(title);
+        if let Some(metrics) = &cpu_metrics {
+            width = width.max(32.0 + text_w_value(painter, metrics, 20.0, scale));
+        }
+    }
+    if vis.gpu {
+        let title = 18.0
+            + text_w_label(painter, "GPU", 24.0, scale, true)
+            + 4.0
+            + text_w_label(painter, &data.gpu_name, 24.0, scale, false)
+            + 12.0
+            + text_w_value(painter, &panel_load_text(data.gpu_load), 26.0, scale)
+            + 18.0;
+        width = width.max(title);
+        if let Some(metrics) = &gpu_metrics {
+            width = width.max(32.0 + text_w_value(painter, metrics, 20.0, scale));
+        }
+    }
+    if vis.vram {
+        width = width.max(
+            18.0
+                + text_w_label(painter, "VRAM", 24.0, scale, true)
+                + 12.0
+                + text_w_value(painter, &vram_text, 24.0, scale)
+                + 18.0,
+        );
+    }
+    if vis.ram {
+        let speed_w = if ram_speed.is_empty() {
+            0.0
+        } else {
+            8.0 + text_w_label(painter, &ram_speed, 20.0, scale, false)
+        };
+        width = width.max(
+            18.0
+                + text_w_label(painter, "RAM", 24.0, scale, true)
+                + speed_w
+                + 12.0
+                + text_w_value(painter, &ram_text, 24.0, scale)
+                + 18.0,
+        );
+    }
+    let width = width.clamp(360.0, 900.0);
+
+    let header_h = 380.0;
+    let gap = 22.0;
+    let mut y = header_h;
+    let mut cpu_y = None;
+    let mut gpu_y = None;
+    let mut vram_y = None;
+    let mut ram_y = None;
+    let mut any = false;
+    if vis.cpu {
+        cpu_y = Some(y);
+        y += panel_block_height(scale, cpu_metrics.is_some()) / scale + gap;
+        any = true;
+    }
+    if vis.gpu {
+        gpu_y = Some(y);
+        y += panel_block_height(scale, gpu_metrics.is_some()) / scale + gap;
+        any = true;
+    }
+    if vis.vram {
+        vram_y = Some(y);
+        y += 56.0 + gap;
+        any = true;
+    }
+    if vis.ram {
+        ram_y = Some(y);
+        y += 56.0 + gap;
+        any = true;
+    }
+    let height = if any { y - gap + 16.0 } else { header_h + 16.0 };
+
+    PanelGeometry {
+        width,
+        height,
+        cpu_y,
+        gpu_y,
+        vram_y,
+        ram_y,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompactColumnKind {
+    Cpu,
+    Gpu,
+    Vram,
+    Ram,
+}
+
+struct CompactColumn {
+    kind: CompactColumnKind,
+    x: f32,
+}
+
+struct CompactGeometry {
+    width: f32,
+    height: f32,
+    sep1_x: f32,
+    frame_x: f32,
+    lows_x: f32,
+    low_col_w: f32,
+    sep2_x: f32,
+    cpu_x: Option<f32>,
+    gpu_x: Option<f32>,
+    right_x: Option<f32>,
+    right_w: f32,
+    row2_y: f32,
+    row3_y: Option<f32>,
+    bottom: Vec<CompactColumn>,
+}
+
+impl CompactGeometry {
+    fn size(&self, scale: f32) -> Vec2 {
+        Vec2::new(self.width * scale, self.height * scale)
+    }
+}
+
+fn compact_cpu_details(data: &OverlayData, vis: &OverlayVisibility) -> String {
+    let mut parts = Vec::new();
+    if vis.cpu_temp {
+        parts.push(metric_temp(data.cpu_temp));
+    }
+    if vis.cpu_power {
+        parts.push(metric_power(data.cpu_power));
+    }
+    parts.join("  ·  ")
+}
+
+fn compact_gpu_details(data: &OverlayData, vis: &OverlayVisibility) -> String {
+    let mut parts = Vec::new();
+    if vis.gpu_temp {
+        parts.push(metric_temp(data.gpu_temp));
+    }
+    if vis.gpu_power {
+        parts.push(metric_power(data.gpu_power));
+    }
+    if vis.gpu_voltage {
+        if let Some(value) = metric_voltage(data.gpu_voltage) {
+            parts.push(value);
+        }
+    }
+    parts.join("  ·  ")
+}
+
+fn compact_gpu_bottom(data: &OverlayData, vis: &OverlayVisibility) -> String {
+    let mut parts = Vec::new();
+    if vis.gpu_mhz {
+        parts.push(metric_mhz(data.gpu_clock));
+    }
+    if vis.gpu_hotspot {
+        parts.push(format!("hotspot {}", metric_temp(data.hotspot)));
+    }
+    parts.join("  ·  ")
+}
+
+fn compact_vram_right(data: &OverlayData, vis: &OverlayVisibility) -> String {
+    let mut text = match (data.vram_used, data.vram_total) {
+        (Some(used), Some(total)) if total > 0.0 => {
+            format!("{:.1}/{:.1}", used / 1024.0, total / 1024.0)
+        }
+        _ => "н/д".to_owned(),
+    };
+    if vis.vram_temp {
+        if let Some(value) = data.vram_temp.filter(|value| *value > 0.0) {
+            text.push_str(&format!(" · {value:.0}°C"));
+        }
+    }
+    text
+}
+
+fn compact_ram_right(data: &OverlayData) -> String {
+    if data.ram_total_gb > 0.0 {
+        format!("{:.1}/{:.0}", data.ram_used_gb, data.ram_total_gb)
+    } else {
+        "н/д".to_owned()
+    }
+}
+
+fn compact_ram_bottom(data: &OverlayData) -> String {
+    if data.ram_name.contains("МГц") {
+        data.ram_name.clone()
+    } else if !data.ram_name.is_empty() && data.ram_name.chars().all(|ch| ch.is_ascii_digit()) {
+        format!("DDR4 {} МГц", data.ram_name)
+    } else if data.ram_speed_mhz > 0 {
+        format!("DDR4 {} МГц", data.ram_speed_mhz)
+    } else if data.ram_name.trim().is_empty() {
+        "н/д".to_owned()
+    } else {
+        data.ram_name.clone()
+    }
+}
+
+fn compact_geometry(
+    painter: &egui::Painter,
+    scale: f32,
+    data: &OverlayData,
+    vis: &OverlayVisibility,
+) -> CompactGeometry {
+    let margin = 18.0;
+    let fps_w = (text_w_value(painter, &format!("{:.0}", data.fps), 30.0, scale)
+        + 9.0
+        + text_w_label(painter, &data.fps_label, 11.0, scale, false))
+    .max(56.0);
+    let sep1_x = margin + fps_w;
+    let frame_x = sep1_x + 22.0;
+    let frame_text = format!("{:.1}  мс", data.frame_ms);
+    let frame_w = text_w_value(painter, &frame_text, 15.5, scale)
+        .max(text_w_label(painter, "кадр", 10.0, scale, false));
+    let lows_x = frame_x + frame_w + 18.0;
+
+    let low1_label = if data.low1_label.eq_ignore_ascii_case("1% low") {
+        "1% low".to_owned()
+    } else {
+        data.low1_label.clone()
+    };
+    let low01_label = if data.low01_label.eq_ignore_ascii_case("0.1% low") {
+        "0.1% low".to_owned()
+    } else {
+        data.low01_label.clone()
+    };
+    let low1_w = text_w_value(painter, &overlay_low_text(data.low1), 14.0, scale)
+        .max(text_w_label(painter, &low1_label, 9.5, scale, false));
+    let low01_w = text_w_value(painter, &overlay_low_text(data.low01), 14.0, scale)
+        .max(text_w_label(painter, &low01_label, 9.5, scale, false));
+    let low_col_w = low1_w.max(low01_w);
+    let lows_w = low_col_w * 2.0 + 10.0;
+    let sep2_x = lows_x + lows_w;
+
+    let cpu_details = compact_cpu_details(data, vis);
+    let cpu_header_w = text_w_label(painter, "CPU", 12.0, scale, true)
+        + 4.0
+        + text_w_value(painter, &format!("{:.0}%", data.cpu_load), 13.0, scale);
+    let cpu_text_w = cpu_header_w.max(text_w_label(painter, &cpu_details, 11.0, scale, false));
+    let cpu_block_w = 50.0 + cpu_text_w;
+    let mut x = sep2_x + 18.0;
+    let cpu_x = if vis.cpu {
+        let value = x;
+        x += cpu_block_w + 14.0;
+        Some(value)
+    } else {
+        None
+    };
+
+    let gpu_details = compact_gpu_details(data, vis);
+    let gpu_header_w = text_w_label(painter, "GPU", 12.0, scale, true)
+        + 4.0
+        + text_w_value(painter, &panel_load_text(data.gpu_load), 13.0, scale);
+    let gpu_text_w = gpu_header_w.max(text_w_label(painter, &gpu_details, 11.0, scale, false));
+    let gpu_block_w = 50.0 + gpu_text_w;
+    let gpu_x = if vis.gpu {
+        let value = x;
+        x += gpu_block_w + 14.0;
+        Some(value)
+    } else {
+        None
+    };
+
+    let vram_right = compact_vram_right(data, vis);
+    let ram_right = compact_ram_right(data);
+    let right_w = if vis.vram || vis.ram {
+        let mut value = 100.0f32;
+        if vis.vram {
+            value = value.max(
+                text_w_label(painter, "VRAM", 9.5, scale, false)
+                    + 8.0
+                    + text_w_value(painter, &vram_right, 11.5, scale),
+            );
+        }
+        if vis.ram {
+            value = value.max(
+                text_w_label(painter, "RAM", 9.5, scale, false)
+                    + 8.0
+                    + text_w_value(painter, &ram_right, 11.5, scale),
+            );
+        }
+        value
+    } else {
+        0.0
+    };
+    let top_total = if right_w > 0.0 {
+        x + 14.0 + right_w + margin
+    } else {
+        x + margin
+    };
+
+    let mut bottom_specs: Vec<(CompactColumnKind, String, String, Color32)> = Vec::new();
+    let vram_color = Color32::from_rgb(0xc9, 0xa6, 0xff);
+    let ram_color = Color32::from_rgb(0x7c, 0xf0, 0xc2);
+    if vis.cpu {
+        let value = if vis.cpu_mhz {
+            overlay_cpu_clock_text(data.cpu_mhz, data.cpu_mhz_max)
+        } else {
+            String::new()
+        };
+        bottom_specs.push((
+            CompactColumnKind::Cpu,
+            data.cpu_name.to_uppercase(),
+            value,
+            Color32::from_rgb(0x7d, 0xb8, 0xff),
+        ));
+    }
+    if vis.gpu {
+        bottom_specs.push((
+            CompactColumnKind::Gpu,
+            data.gpu_name.to_uppercase(),
+            compact_gpu_bottom(data, vis),
+            Color32::from_rgb(0xff, 0x8f, 0xa8),
+        ));
+    }
+    if vis.vram {
+        let value = if vis.vram_mhz {
+            data.gpu_memory_clock
+                .filter(|value| *value > 0.0)
+                .map(|value| format!("{value:.0} МГц"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        bottom_specs.push((
+            CompactColumnKind::Vram,
+            "VRAM".to_owned(),
+            value,
+            vram_color,
+        ));
+    }
+    if vis.ram {
+        bottom_specs.push((
+            CompactColumnKind::Ram,
+            "RAM".to_owned(),
+            compact_ram_bottom(data),
+            ram_color,
+        ));
+    }
+    let mut bottom = Vec::new();
+    let mut bx = margin;
+    for (kind, header, value, _) in bottom_specs {
+        let width = text_w_label(painter, &header, 11.5, scale, true)
+            .max(text_w_value(painter, &value, 13.0, scale))
+            + 6.0;
+        bottom.push(CompactColumn {
+            kind,
+            x: bx,
+        });
+        bx += width + 24.0;
+    }
+    let bottom_total = if bottom.is_empty() {
+        0.0
+    } else {
+        bx - 24.0 + margin
+    };
+
+    let width = top_total.max(bottom_total).max(300.0).min(1000.0);
+    let right_x = if right_w > 0.0 {
+        Some(width - margin - right_w)
+    } else {
+        None
+    };
+    let row2_y = 72.0;
+    let row3_y = if bottom.is_empty() { None } else { Some(122.0) };
+    let height = if bottom.is_empty() { 109.0 } else { 171.0 };
+
+    CompactGeometry {
+        width,
+        height,
+        sep1_x,
+        frame_x,
+        lows_x,
+        low_col_w,
+        sep2_x,
+        cpu_x,
+        gpu_x,
+        right_x,
+        right_w,
+        row2_y,
+        row3_y,
+        bottom,
+    }
 }
 
 fn style_alpha(opacity: f32) -> u8 {
@@ -6846,6 +7609,8 @@ fn paint_panel_overlay(
     opacity: f32,
     history: &VecDeque<f32>,
     preview: bool,
+    vis: &OverlayVisibility,
+    geometry: &PanelGeometry,
 ) {
     let background_alpha = style_alpha(opacity);
     let p = |x: f32, y: f32| origin + Vec2::new(x * scale, y * scale);
@@ -6863,7 +7628,7 @@ fn paint_panel_overlay(
     let amber = c(0xf5, 0x9e, 0x0b);
     let dashed = bgc(0x21, 0x26, 0x2c);
 
-    let panel = Rect::from_min_size(origin, panel_overlay_size(scale));
+    let panel = Rect::from_min_size(origin, geometry.size(scale));
     painter.rect_filled(panel, cr(20.0), bgc(0x11, 0x16, 0x1d));
 
     let fps_galley = painter.layout_no_wrap(
@@ -6900,14 +7665,14 @@ fn paint_panel_overlay(
         muted,
     );
     painter.text(
-        p(571.0, 92.0),
+        p(geometry.width - 20.0, 92.0),
         Align2::RIGHT_TOP,
         "время кадра",
         style_font(18.0, scale, false),
         muted,
     );
 
-    let chart = Rect::from_min_max(p(16.0, 141.0), p(575.0, 216.0));
+    let chart = Rect::from_min_max(p(16.0, 141.0), p(geometry.width - 16.0, 216.0));
     painter.rect_stroke(
         chart,
         CornerRadius::ZERO,
@@ -6916,7 +7681,7 @@ fn paint_panel_overlay(
     );
     let average_y = 216.0 - 75.0 * (data.frame_ms as f32 / 25.0).clamp(0.0, 1.0);
     painter.extend(egui::Shape::dashed_line(
-        &[p(18.0, average_y), p(574.0, average_y)],
+        &[p(18.0, average_y), p(geometry.width - 18.0, average_y)],
         Stroke::new(1.0, dashed),
         (5.0 * scale).max(1.0),
         (6.0 * scale).max(1.0),
@@ -6931,7 +7696,7 @@ fn paint_panel_overlay(
     };
     paint_style_spark(
         painter,
-        Rect::from_min_max(p(18.0, 142.0), p(574.0, 214.0)),
+        Rect::from_min_max(p(18.0, 142.0), p(geometry.width - 18.0, 214.0)),
         &values,
         accent,
         2.0 * scale,
@@ -6941,8 +7706,13 @@ fn paint_panel_overlay(
         4.5 * scale,
     );
 
-    let left_card = Rect::from_min_max(p(16.0, 242.0), p(284.0, 337.0));
-    let right_card = Rect::from_min_max(p(302.0, 242.0), p(575.0, 337.0));
+    let card_gap = 18.0;
+    let card_w = (geometry.width - 32.0 - card_gap) / 2.0;
+    let left_card = Rect::from_min_max(p(16.0, 242.0), p(16.0 + card_w, 337.0));
+    let right_card = Rect::from_min_max(
+        p(16.0 + card_w + card_gap, 242.0),
+        p(16.0 + card_w * 2.0 + card_gap, 337.0),
+    );
     painter.rect_filled(left_card, cr(16.0), bgc(0x1f, 0x22, 0x2a));
     painter.rect_filled(right_card, cr(16.0), bgc(0x32, 0x2b, 0x1d));
     painter.rect_stroke(
@@ -6956,6 +7726,8 @@ fn paint_panel_overlay(
     } else {
         data.low01_label.clone()
     };
+    let right_left = right_card.left() + 16.0 * scale;
+    let right_top = origin.y + 254.0 * scale;
     painter.text(
         p(32.0, 254.0),
         Align2::LEFT_TOP,
@@ -6971,230 +7743,158 @@ fn paint_panel_overlay(
         white,
     );
     painter.text(
-        p(318.0, 254.0),
+        egui::pos2(right_left, right_top),
         Align2::LEFT_TOP,
         &low01_title,
         style_font(15.0, scale, false),
         amber,
     );
     painter.text(
-        p(318.0, 272.0),
+        egui::pos2(right_left, origin.y + 272.0 * scale),
         Align2::LEFT_TOP,
         overlay_low_text(data.low01),
         style_value_font(42.0, scale),
         amber,
     );
 
-    painter.line_segment([p(16.0, 366.0), p(575.0, 366.0)], Stroke::new(1.0, line));
-
-    let temp = |value: Option<f32>| {
-        value
-            .map(|v| format!("{v:.0}°C"))
-            .unwrap_or_else(|| "н/д".to_owned())
-    };
-    let mhz = |value: Option<f32>| {
-        value
-            .map(|v| format!("{v:.0} МГц"))
-            .unwrap_or_else(|| "н/д МГц".to_owned())
-    };
-    let power = |value: Option<f32>| {
-        value
-            .filter(|v| *v > 0.0)
-            .map(|v| format!("{v:.0} Вт"))
-            .unwrap_or_else(|| "н/д".to_owned())
-    };
-    let cpu_mhz = match (data.cpu_mhz, data.cpu_mhz_max) {
-        (Some(average), Some(maximum)) if (average - maximum).abs() >= 1.0 => {
-            format!("{average:.0} / {maximum:.0} МГц")
-        }
-        (Some(average), _) => format!("{average:.0} МГц"),
-        _ => "н/д МГц".to_owned(),
-    };
-
-    let cpu_word =
-        painter.layout_no_wrap("CPU".to_owned(), style_font(24.0, scale, true), cpu_color);
-    painter.galley(p(18.0, 402.0), cpu_word.clone(), cpu_color);
-    painter.text(
-        p(18.0 + cpu_word.size().x / scale + 4.0, 402.0),
-        Align2::LEFT_TOP,
-        &data.cpu_name,
-        style_font(24.0, scale, false),
-        white,
-    );
-    painter.text(
-        p(575.0, 400.0),
-        Align2::RIGHT_TOP,
-        format!("{:.0}%", data.cpu_load),
-        style_value_font(26.0, scale),
-        white,
-    );
-    paint_style_bar(
-        painter,
-        Rect::from_min_max(p(16.0, 442.0), p(575.0, 452.0)),
-        data.cpu_load / 100.0,
-        cpu_color,
-        line,
-        5,
-    );
-    painter.text(
-        p(16.0, 466.0),
-        Align2::LEFT_TOP,
-        temp(data.cpu_temp),
-        style_value_font(20.0, scale),
-        white,
-    );
-    painter.text(
-        p(295.5, 466.0),
-        Align2::CENTER_TOP,
-        cpu_mhz,
-        style_value_font(20.0, scale),
-        white,
-    );
-    painter.text(
-        p(575.0, 466.0),
-        Align2::RIGHT_TOP,
-        power(data.cpu_power),
-        style_value_font(20.0, scale),
-        white,
+    painter.line_segment(
+        [p(16.0, 366.0), p(geometry.width - 16.0, 366.0)],
+        Stroke::new(1.0, line),
     );
 
-    let gpu_word =
-        painter.layout_no_wrap("GPU".to_owned(), style_font(24.0, scale, true), gpu_color);
-    painter.galley(p(18.0, 527.0), gpu_word.clone(), gpu_color);
-    painter.text(
-        p(18.0 + gpu_word.size().x / scale + 4.0, 527.0),
-        Align2::LEFT_TOP,
-        &data.gpu_name,
-        style_font(24.0, scale, false),
-        white,
-    );
-    painter.text(
-        p(575.0, 525.0),
-        Align2::RIGHT_TOP,
-        data
-            .gpu_load
-            .map(|value| format!("{value:.0}%"))
-            .unwrap_or_else(|| "н/д".to_owned()),
-        style_value_font(26.0, scale),
-        white,
-    );
-    paint_style_bar(
-        painter,
-        Rect::from_min_max(p(16.0, 568.0), p(575.0, 578.0)),
-        data.gpu_load.unwrap_or(0.0) / 100.0,
-        gpu_color,
-        line,
-        5,
-    );
-    let gpu_temp_text = match (data.gpu_temp, data.hotspot) {
-        (Some(temp), Some(hot)) => format!("{temp:.0}°C / {hot:.0}°C hot"),
-        (Some(temp), None) => format!("{temp:.0}°C"),
-        _ => "н/д".to_owned(),
-    };
-    painter.text(
-        p(16.0, 592.0),
-        Align2::LEFT_TOP,
-        gpu_temp_text,
-        style_value_font(20.0, scale),
-        white,
-    );
-    painter.text(
-        p(295.5, 592.0),
-        Align2::CENTER_TOP,
-        mhz(data.gpu_clock),
-        style_value_font(20.0, scale),
-        white,
-    );
-    painter.text(
-        p(575.0, 592.0),
-        Align2::RIGHT_TOP,
-        power(data.gpu_power),
-        style_value_font(20.0, scale),
-        white,
-    );
-
-    painter.line_segment([p(16.0, 644.0), p(575.0, 644.0)], Stroke::new(1.0, line));
-
-    let vram_percent = match (data.vram_used, data.vram_total) {
-        (Some(used), Some(total)) if total > 0.0 => Some(used / total * 100.0),
-        _ => None,
-    };
-    let vram_text = match (data.vram_used, data.vram_total) {
-        (Some(used), Some(total)) if total > 0.0 => format!(
-            "{:.1} / {:.1} ГБ · {:.0}%",
-            used / 1024.0,
-            total / 1024.0,
-            vram_percent.unwrap_or(0.0)
-        ),
-        _ => "н/д".to_owned(),
-    };
-    painter.text(
-        p(18.0, 672.0),
-        Align2::LEFT_TOP,
-        "VRAM",
-        style_font(24.0, scale, true),
-        vram_color,
-    );
-    painter.text(
-        p(575.0, 670.0),
-        Align2::RIGHT_TOP,
-        vram_text,
-        style_value_font(24.0, scale),
-        white,
-    );
-    paint_style_bar(
-        painter,
-        Rect::from_min_max(p(16.0, 713.0), p(575.0, 722.0)),
-        vram_percent.unwrap_or(0.0) / 100.0,
-        vram_color,
-        line,
-        5,
-    );
-
-    let ram_text = if data.ram_total_gb > 0.0 {
-        format!(
-            "{:.1} / {:.0} ГБ · {:.0}%",
-            data.ram_used_gb, data.ram_total_gb, data.ram_load
-        )
-    } else {
-        "н/д".to_owned()
-    };
-    let ram_word =
-        painter.layout_no_wrap("RAM".to_owned(), style_font(24.0, scale, true), ram_color);
-    painter.galley(p(18.0, 755.0), ram_word.clone(), ram_color);
-    let ram_speed = if !data.ram_name.is_empty() && data.ram_name.chars().all(|ch| ch.is_ascii_digit()) {
-        format!("{} МГц", data.ram_name)
-    } else if data.ram_name.contains("МГц") {
-        data.ram_name.clone()
-    } else if data.ram_speed_mhz > 0 {
-        format!("{} МГц", data.ram_speed_mhz)
-    } else {
-        String::new()
-    };
-    if !ram_speed.is_empty() {
+    if let Some(y) = geometry.cpu_y {
+        let cpu_word =
+            painter.layout_no_wrap("CPU".to_owned(), style_font(24.0, scale, true), cpu_color);
+        painter.galley(p(18.0, y), cpu_word.clone(), cpu_color);
         painter.text(
-            p(18.0 + ram_word.size().x / scale + 4.0, 758.0),
+            p(18.0 + cpu_word.size().x / scale + 4.0, y),
             Align2::LEFT_TOP,
-            ram_speed,
-            style_font(20.0, scale, false),
+            &data.cpu_name,
+            style_font(24.0, scale, false),
             white,
         );
+        painter.text(
+            p(geometry.width - 18.0, y - 2.0),
+            Align2::RIGHT_TOP,
+            format!("{:.0}%", data.cpu_load),
+            style_value_font(26.0, scale),
+            white,
+        );
+        paint_style_bar(
+            painter,
+            Rect::from_min_max(p(16.0, y + 40.0), p(geometry.width - 16.0, y + 50.0)),
+            data.cpu_load / 100.0,
+            cpu_color,
+            line,
+            5,
+        );
+        if let Some(metrics) = panel_cpu_metrics(data, vis) {
+            painter.text(
+                p(16.0, y + 58.0),
+                Align2::LEFT_TOP,
+                metrics,
+                style_value_font(20.0, scale),
+                white,
+            );
+        }
     }
-    painter.text(
-        p(575.0, 753.0),
-        Align2::RIGHT_TOP,
-        ram_text,
-        style_value_font(24.0, scale),
-        white,
-    );
-    paint_style_bar(
-        painter,
-        Rect::from_min_max(p(16.0, 796.0), p(575.0, 805.0)),
-        data.ram_load / 100.0,
-        ram_color,
-        line,
-        5,
-    );
+
+    if let Some(y) = geometry.gpu_y {
+        let gpu_word =
+            painter.layout_no_wrap("GPU".to_owned(), style_font(24.0, scale, true), gpu_color);
+        painter.galley(p(18.0, y), gpu_word.clone(), gpu_color);
+        painter.text(
+            p(18.0 + gpu_word.size().x / scale + 4.0, y),
+            Align2::LEFT_TOP,
+            &data.gpu_name,
+            style_font(24.0, scale, false),
+            white,
+        );
+        painter.text(
+            p(geometry.width - 18.0, y - 2.0),
+            Align2::RIGHT_TOP,
+            panel_load_text(data.gpu_load),
+            style_value_font(26.0, scale),
+            white,
+        );
+        paint_style_bar(
+            painter,
+            Rect::from_min_max(p(16.0, y + 40.0), p(geometry.width - 16.0, y + 50.0)),
+            data.gpu_load.unwrap_or(0.0) / 100.0,
+            gpu_color,
+            line,
+            5,
+        );
+        if let Some(metrics) = panel_gpu_metrics(data, vis) {
+            painter.text(
+                p(16.0, y + 58.0),
+                Align2::LEFT_TOP,
+                metrics,
+                style_value_font(20.0, scale),
+                white,
+            );
+        }
+    }
+
+    if let Some(y) = geometry.vram_y {
+        painter.text(
+            p(18.0, y),
+            Align2::LEFT_TOP,
+            "VRAM",
+            style_font(24.0, scale, true),
+            vram_color,
+        );
+        painter.text(
+            p(geometry.width - 18.0, y - 2.0),
+            Align2::RIGHT_TOP,
+            panel_vram_text(data, vis),
+            style_value_font(24.0, scale),
+            white,
+        );
+        let percent = match (data.vram_used, data.vram_total) {
+            (Some(used), Some(total)) if total > 0.0 => used / total,
+            _ => 0.0,
+        };
+        paint_style_bar(
+            painter,
+            Rect::from_min_max(p(16.0, y + 40.0), p(geometry.width - 16.0, y + 50.0)),
+            percent,
+            vram_color,
+            line,
+            5,
+        );
+    }
+
+    if let Some(y) = geometry.ram_y {
+        let ram_word =
+            painter.layout_no_wrap("RAM".to_owned(), style_font(24.0, scale, true), ram_color);
+        painter.galley(p(18.0, y), ram_word.clone(), ram_color);
+        let speed = panel_ram_speed(data);
+        if !speed.is_empty() {
+            painter.text(
+                p(18.0 + ram_word.size().x / scale + 4.0, y + 3.0),
+                Align2::LEFT_TOP,
+                speed,
+                style_font(20.0, scale, false),
+                white,
+            );
+        }
+        painter.text(
+            p(geometry.width - 18.0, y - 2.0),
+            Align2::RIGHT_TOP,
+            panel_ram_text(data),
+            style_value_font(24.0, scale),
+            white,
+        );
+        paint_style_bar(
+            painter,
+            Rect::from_min_max(p(16.0, y + 40.0), p(geometry.width - 16.0, y + 50.0)),
+            data.ram_load / 100.0,
+            ram_color,
+            line,
+            5,
+        );
+    }
 }
 
 fn paint_compact_overlay(
@@ -7205,6 +7905,8 @@ fn paint_compact_overlay(
     opacity: f32,
     history: &VecDeque<f32>,
     preview: bool,
+    vis: &OverlayVisibility,
+    geometry: &CompactGeometry,
 ) {
     let background_alpha = style_alpha(opacity);
     let p = |x: f32, y: f32| origin + Vec2::new(x * scale, y * scale);
@@ -7225,7 +7927,7 @@ fn paint_compact_overlay(
     let dash_alpha = (background_alpha as f32 * 0.42).round().clamp(0.0, 255.0) as u8;
     let dash = style_color(0xff, 0xc2, 0x4d, dash_alpha);
 
-    let row1 = Rect::from_min_max(p(0.0, 0.0), p(710.0, 59.0));
+    let row1 = Rect::from_min_max(p(0.0, 0.0), p(geometry.width, 59.0));
     painter.rect_filled(row1, cr(20.0), bg);
 
     let fps_galley = painter.layout_no_wrap(
@@ -7241,22 +7943,26 @@ fn paint_compact_overlay(
         style_font(11.0, scale, false),
         muted,
     );
-    painter.line_segment([p(100.0, 8.0), p(100.0, 51.0)], Stroke::new(1.0, line));
+    painter.line_segment(
+        [p(geometry.sep1_x, 8.0), p(geometry.sep1_x, 51.0)],
+        Stroke::new(1.0, line),
+    );
 
     painter.text(
-        p(122.0, 8.0),
+        p(geometry.frame_x, 8.0),
         Align2::LEFT_TOP,
         format!("{:.1}  мс", data.frame_ms),
         style_value_font(15.5, scale),
         white,
     );
     painter.text(
-        p(122.0, 29.0),
+        p(geometry.frame_x, 29.0),
         Align2::LEFT_TOP,
         "кадр",
         style_font(10.0, scale, false),
         muted,
     );
+
     let low1_label = if data.low1_label.eq_ignore_ascii_case("1% low") {
         "1% low".to_owned()
     } else {
@@ -7268,174 +7974,152 @@ fn paint_compact_overlay(
         data.low01_label.clone()
     };
     painter.text(
-        p(197.0, 9.0),
+        p(geometry.lows_x, 9.0),
         Align2::LEFT_TOP,
         overlay_low_text(data.low1),
         style_value_font(14.0, scale),
         white,
     );
     painter.text(
-        p(197.0, 29.0),
+        p(geometry.lows_x, 29.0),
         Align2::LEFT_TOP,
         &low1_label,
         style_font(9.5, scale, false),
         muted,
     );
+    let low01_x = geometry.lows_x + geometry.low_col_w + 10.0;
     painter.text(
-        p(241.0, 9.0),
+        p(low01_x, 9.0),
         Align2::LEFT_TOP,
         overlay_low_text(data.low01),
         style_value_font(14.0, scale),
         amber,
     );
     painter.text(
-        p(241.0, 29.0),
+        p(low01_x, 29.0),
         Align2::LEFT_TOP,
         &low01_label,
         style_font(9.5, scale, false),
         amber,
     );
-    painter.line_segment([p(301.0, 8.0), p(301.0, 51.0)], Stroke::new(1.0, line));
+    if vis.cpu || vis.gpu || vis.vram || vis.ram {
+        painter.line_segment(
+            [p(geometry.sep2_x, 8.0), p(geometry.sep2_x, 51.0)],
+            Stroke::new(1.0, line),
+        );
+    }
 
-    let cpu_center = p(335.0, 29.5);
-    paint_style_ring(
-        painter,
-        cpu_center,
-        20.0 * scale,
-        3.5 * scale,
-        data.cpu_load / 100.0,
-        cpu_color,
-        track,
-    );
-    let cpu_word =
-        painter.layout_no_wrap("CPU".to_owned(), style_font(12.0, scale, true), white);
-    painter.galley(p(365.0, 10.0), cpu_word.clone(), white);
-    painter.text(
-        p(365.0 + cpu_word.size().x / scale + 4.0, 10.0),
-        Align2::LEFT_TOP,
-        format!("{:.0}%", data.cpu_load),
-        style_value_font(13.0, scale),
-        white,
-    );
-    painter.text(
-        p(365.0, 28.0),
-        Align2::LEFT_TOP,
-        format!(
-            "{}   ·   {}",
-            data.cpu_temp
-                .map(|value| format!("{value:.0}°C"))
-                .unwrap_or_else(|| "н/д".to_owned()),
-            data.cpu_power
-                .filter(|value| *value > 0.0)
-                .map(|value| format!("{value:.0} Вт"))
-                .unwrap_or_else(|| "н/д".to_owned())
-        ),
-        style_font(11.0, scale, false),
-        muted,
-    );
-
-    let gpu_center = p(470.0, 29.5);
-    paint_style_ring(
-        painter,
-        gpu_center,
-        20.0 * scale,
-        3.5 * scale,
-        data.gpu_load.unwrap_or(0.0) / 100.0,
-        gpu_color,
-        track,
-    );
-    let gpu_word =
-        painter.layout_no_wrap("GPU".to_owned(), style_font(12.0, scale, true), white);
-    painter.galley(p(500.0, 10.0), gpu_word.clone(), white);
-    painter.text(
-        p(500.0 + gpu_word.size().x / scale + 4.0, 10.0),
-        Align2::LEFT_TOP,
-        data
-            .gpu_load
-            .map(|value| format!("{value:.0}%"))
-            .unwrap_or_else(|| "н/д".to_owned()),
-        style_value_font(13.0, scale),
-        white,
-    );
-    painter.text(
-        p(500.0, 28.0),
-        Align2::LEFT_TOP,
-        format!(
-            "{}   ·   {}",
-            data.gpu_temp
-                .map(|value| format!("{value:.0}°C"))
-                .unwrap_or_else(|| "н/д".to_owned()),
-            data.gpu_power
-                .filter(|value| *value > 0.0)
-                .map(|value| format!("{value:.0} Вт"))
-                .unwrap_or_else(|| "н/д".to_owned())
-        ),
-        style_font(11.0, scale, false),
-        muted,
-    );
-    painter.line_segment([p(592.0, 8.0), p(592.0, 51.0)], Stroke::new(1.0, line));
-
-    let vram_short = match (data.vram_used, data.vram_total) {
-        (Some(used), Some(total)) if total > 0.0 => {
-            format!("{:.1}/{:.0}", used / 1024.0, total / 1024.0)
+    if let Some(x) = geometry.cpu_x {
+        let center = p(x + 20.0, 29.5);
+        paint_style_ring(painter, center, 20.0 * scale, 3.5 * scale, data.cpu_load / 100.0, cpu_color, track);
+        let word_x = x + 50.0;
+        let cpu_word =
+            painter.layout_no_wrap("CPU".to_owned(), style_font(12.0, scale, true), white);
+        painter.galley(p(word_x, 10.0), cpu_word.clone(), white);
+        painter.text(
+            p(word_x + cpu_word.size().x / scale + 4.0, 10.0),
+            Align2::LEFT_TOP,
+            format!("{:.0}%", data.cpu_load),
+            style_value_font(13.0, scale),
+            white,
+        );
+        let details = compact_cpu_details(data, vis);
+        if !details.is_empty() {
+            painter.text(
+                p(word_x, 28.0),
+                Align2::LEFT_TOP,
+                details,
+                style_font(11.0, scale, false),
+                muted,
+            );
         }
-        _ => "н/д".to_owned(),
-    };
-    let vram_percent = match (data.vram_used, data.vram_total) {
-        (Some(used), Some(total)) if total > 0.0 => used / total,
-        _ => 0.0,
-    };
-    painter.text(
-        p(614.0, 2.5),
-        Align2::LEFT_TOP,
-        "VRAM",
-        style_font(9.5, scale, false),
-        muted,
-    );
-    painter.text(
-        p(691.0, 2.5),
-        Align2::RIGHT_TOP,
-        vram_short,
-        style_value_font(11.5, scale),
-        white,
-    );
-    paint_style_bar(
-        painter,
-        Rect::from_min_max(p(614.0, 21.5), p(691.0, 24.5)),
-        vram_percent,
-        vram_color,
-        track,
-        2,
-    );
-    let ram_short = if data.ram_total_gb > 0.0 {
-        format!("{:.1}/{:.0}", data.ram_used_gb, data.ram_total_gb)
-    } else {
-        "н/д".to_owned()
-    };
-    painter.text(
-        p(614.0, 28.5),
-        Align2::LEFT_TOP,
-        "RAM",
-        style_font(9.5, scale, false),
-        muted,
-    );
-    painter.text(
-        p(691.0, 28.5),
-        Align2::RIGHT_TOP,
-        ram_short,
-        style_value_font(11.5, scale),
-        white,
-    );
-    paint_style_bar(
-        painter,
-        Rect::from_min_max(p(614.0, 47.5), p(691.0, 50.5)),
-        data.ram_load / 100.0,
-        ram_color,
-        track,
-        2,
-    );
+    }
 
-    let row2 = Rect::from_min_max(p(0.0, 72.0), p(710.0, 109.0));
+    if let Some(x) = geometry.gpu_x {
+        let center = p(x + 20.0, 29.5);
+        paint_style_ring(
+            painter,
+            center,
+            20.0 * scale,
+            3.5 * scale,
+            data.gpu_load.unwrap_or(0.0) / 100.0,
+            gpu_color,
+            track,
+        );
+        let word_x = x + 50.0;
+        let gpu_word =
+            painter.layout_no_wrap("GPU".to_owned(), style_font(12.0, scale, true), white);
+        painter.galley(p(word_x, 10.0), gpu_word.clone(), white);
+        painter.text(
+            p(word_x + gpu_word.size().x / scale + 4.0, 10.0),
+            Align2::LEFT_TOP,
+            panel_load_text(data.gpu_load),
+            style_value_font(13.0, scale),
+            white,
+        );
+        let details = compact_gpu_details(data, vis);
+        if !details.is_empty() {
+            painter.text(
+                p(word_x, 28.0),
+                Align2::LEFT_TOP,
+                details,
+                style_font(11.0, scale, false),
+                muted,
+            );
+        }
+    }
+
+    if let Some(right_x) = geometry.right_x {
+        let rows = if vis.vram && vis.ram {
+            vec![(true, 2.5), (false, 28.5)]
+        } else if vis.vram {
+            vec![(true, 16.0)]
+        } else {
+            vec![(false, 16.0)]
+        };
+        for (is_vram, y) in rows {
+            let (label, value, color) = if is_vram {
+                ("VRAM", compact_vram_right(data, vis), vram_color)
+            } else {
+                ("RAM", compact_ram_right(data), ram_color)
+            };
+            painter.text(
+                p(right_x, y),
+                Align2::LEFT_TOP,
+                label,
+                style_font(9.5, scale, false),
+                muted,
+            );
+            painter.text(
+                p(right_x + geometry.right_w, y),
+                Align2::RIGHT_TOP,
+                value,
+                style_value_font(11.5, scale),
+                white,
+            );
+            let percent = if is_vram {
+                match (data.vram_used, data.vram_total) {
+                    (Some(used), Some(total)) if total > 0.0 => used / total,
+                    _ => 0.0,
+                }
+            } else {
+                data.ram_load / 100.0
+            };
+            paint_style_bar(
+                painter,
+                Rect::from_min_max(
+                    p(right_x, y + 19.0),
+                    p(right_x + geometry.right_w, y + 22.0),
+                ),
+                percent,
+                color,
+                track,
+                2,
+            );
+        }
+    }
+
+    let row2 = Rect::from_min_max(p(0.0, geometry.row2_y), p(geometry.width, 109.0));
     painter.rect_filled(row2, cr(18.0), bg);
     painter.text(
         p(18.0, 82.0),
@@ -7444,7 +8128,10 @@ fn paint_compact_overlay(
         style_font(10.5, scale, true),
         accent,
     );
-    let graph = Rect::from_min_max(p(63.0, 77.0), p(532.0, 104.0));
+    let graph = Rect::from_min_max(
+        p(63.0, 77.0),
+        p(geometry.width - 178.0, 104.0),
+    );
     let frame_values: Vec<f32> = if preview {
         demo_overlay_series(96, 13.0, 0.9, 0.53, 9.5)
     } else {
@@ -7455,7 +8142,7 @@ fn paint_compact_overlay(
     };
     let budget_y = 104.0 - 27.0 * (16.7 / 25.0);
     painter.extend(egui::Shape::dashed_line(
-        &[p(63.0, budget_y), p(532.0, budget_y)],
+        &[p(63.0, budget_y), p(geometry.width - 178.0, budget_y)],
         Stroke::new(1.0, dash),
         (4.0 * scale).max(1.0),
         (5.0 * scale).max(1.0),
@@ -7476,15 +8163,14 @@ fn paint_compact_overlay(
         .copied()
         .fold(f32::NEG_INFINITY, f32::max)
         .max(data.frame_ms as f32);
-    let right_x = p(664.0, 79.0).x;
-    let y = p(664.0, 79.0).y;
+    let y = p(0.0, 79.0).y;
     let peak_galley = painter.layout_no_wrap(
         format!("·  пик {peak:.1}"),
         style_value_font(13.5, scale),
         amber,
     );
     painter.galley(
-        egui::pos2(right_x - peak_galley.size().x, y),
+        egui::pos2(p(geometry.width - 46.0, 79.0).x - peak_galley.size().x, y),
         peak_galley,
         amber,
     );
@@ -7499,85 +8185,70 @@ fn paint_compact_overlay(
         style_value_font(13.5, scale),
         white,
     );
-    let frame_right = p(603.0, 79.0).x;
     painter.galley(
-        egui::pos2(frame_right - frame_galley.size().x, y),
+        egui::pos2(p(geometry.width - 107.0, 79.0).x - frame_galley.size().x, y),
         frame_galley,
         white,
     );
 
-    let row3 = Rect::from_min_max(p(0.0, 122.0), p(710.0, 171.0));
-    painter.rect_filled(row3, cr(18.0), bg);
-    let cpu_mhz = match (data.cpu_mhz, data.cpu_mhz_max) {
-        (Some(average), Some(maximum)) if (average - maximum).abs() >= 1.0 => {
-            format!("{average:.0} / {maximum:.0} МГц")
+    if let Some(row3_y) = geometry.row3_y {
+        let row3 = Rect::from_min_max(
+            p(0.0, row3_y),
+            p(geometry.width, row3_y + 49.0),
+        );
+        painter.rect_filled(row3, cr(18.0), bg);
+        for column in &geometry.bottom {
+            let header_y = row3_y + 7.0;
+            let value_y = row3_y + 20.0;
+            let (color, header, value) = match column.kind {
+                CompactColumnKind::Cpu => (
+                    cpu_color,
+                    data.cpu_name.to_uppercase(),
+                    if vis.cpu_mhz {
+                        overlay_cpu_clock_text(data.cpu_mhz, data.cpu_mhz_max)
+                    } else {
+                        String::new()
+                    },
+                ),
+                CompactColumnKind::Gpu => (
+                    gpu_color,
+                    data.gpu_name.to_uppercase(),
+                    compact_gpu_bottom(data, vis),
+                ),
+                CompactColumnKind::Vram => (
+                    vram_color,
+                    "VRAM".to_owned(),
+                    if vis.vram_mhz {
+                        data.gpu_memory_clock
+                            .filter(|value| *value > 0.0)
+                            .map(|value| format!("{value:.0} МГц"))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                ),
+                CompactColumnKind::Ram => {
+                    (ram_color, "RAM".to_owned(), compact_ram_bottom(data))
+                }
+            };
+            painter.text(
+                p(column.x, header_y),
+                Align2::LEFT_TOP,
+                header,
+                style_font(11.5, scale, true),
+                color,
+            );
+            if !value.is_empty() {
+                painter.text(
+                    p(column.x, value_y),
+                    Align2::LEFT_TOP,
+                    value,
+                    style_value_font(13.0, scale),
+                    white,
+                );
+            }
         }
-        (Some(average), _) => format!("{average:.0} МГц"),
-        _ => "н/д МГц".to_owned(),
-    };
-    let gpu_mhz = data
-        .gpu_clock
-        .map(|value| format!("{value:.0} МГц"))
-        .unwrap_or_else(|| "н/д МГц".to_owned());
-    let gpu_extra = data
-        .hotspot
-        .map(|value| format!(" · hotspot {value:.0}°C"))
-        .unwrap_or_default();
-    let ram_bottom = if data.ram_name.contains("МГц") {
-        data.ram_name.clone()
-    } else if !data.ram_name.is_empty()
-        && data.ram_name.chars().all(|ch| ch.is_ascii_digit())
-    {
-        format!("DDR4 {} МГц", data.ram_name)
-    } else if data.ram_speed_mhz > 0 {
-        format!("DDR4 {} МГц", data.ram_speed_mhz)
-    } else if data.ram_name.trim().is_empty() {
-        "н/д".to_owned()
-    } else {
-        data.ram_name.clone()
-    };
-    painter.text(
-        p(18.0, 129.0),
-        Align2::LEFT_TOP,
-        data.cpu_name.to_uppercase(),
-        style_font(11.5, scale, true),
-        cpu_color,
-    );
-    painter.text(
-        p(18.0, 142.0),
-        Align2::LEFT_TOP,
-        cpu_mhz,
-        style_value_font(13.0, scale),
-        white,
-    );
-    painter.text(
-        p(285.0, 129.0),
-        Align2::LEFT_TOP,
-        data.gpu_name.to_uppercase(),
-        style_font(11.5, scale, true),
-        gpu_color,
-    );
-    painter.text(
-        p(285.0, 143.5),
-        Align2::LEFT_TOP,
-        format!("{gpu_mhz}{gpu_extra}"),
-        style_value_font(13.0, scale),
-        white,
-    );
-    painter.text(
-        p(607.0, 129.0),
-        Align2::LEFT_TOP,
-        "RAM",
-        style_font(10.5, scale, true),
-        ram_color,
-    );
-    painter.text(
-        p(607.0, 144.0),
-        Align2::LEFT_TOP,
-        ram_bottom,
-        style_value_font(12.0, scale),
-        white,
-    );
+    }
 }
 
 fn short_fps(value: f64) -> String {

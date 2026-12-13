@@ -26,9 +26,12 @@ pub struct SensorSnapshot {
     pub gpu_temp_c: Option<f32>,
     pub gpu_hotspot_c: Option<f32>,
     pub gpu_clock_mhz: Option<f32>,
+    pub gpu_memory_clock_mhz: Option<f32>,
     pub gpu_power_w: Option<f32>,
+    pub gpu_voltage_v: Option<f32>,
     pub gpu_vram_used_mb: Option<f32>,
     pub gpu_vram_total_mb: Option<f32>,
+    pub gpu_vram_temp_c: Option<f32>,
     pub cpu_clocks_mhz: Vec<f32>,
     pub updated: Option<Instant>,
 }
@@ -85,9 +88,13 @@ impl SensorReader {
                     next.gpu_temp_c = positive(json_number(&value, "gpu_temp_c"));
                     next.gpu_hotspot_c = positive(json_number(&value, "gpu_hotspot_c"));
                     next.gpu_clock_mhz = positive(json_number(&value, "gpu_clock_mhz"));
+                    next.gpu_memory_clock_mhz =
+                        positive(json_number(&value, "gpu_memory_clock_mhz"));
                     next.gpu_power_w = positive(json_number(&value, "gpu_power_w"));
+                    next.gpu_voltage_v = positive(json_number(&value, "gpu_voltage_v"));
                     next.gpu_vram_used_mb = positive(json_number(&value, "gpu_vram_used_mb"));
                     next.gpu_vram_total_mb = positive(json_number(&value, "gpu_vram_total_mb"));
+                    next.gpu_vram_temp_c = positive(json_number(&value, "gpu_vram_temp_c"));
                     if let Some(clocks) = value.get("cpu_clocks_mhz").and_then(|v| v.as_array()) {
                         next.cpu_clocks_mhz = clocks
                             .iter()
@@ -128,11 +135,16 @@ fn find_sensor_exe() -> Option<PathBuf> {
     if sibling.is_file() {
         return Some(sibling);
     }
-    let temp = std::env::temp_dir().join("FOD").join("Sensors").join("FOD.Sensors.exe");
-    if let Ok(meta) = fs::metadata(&temp) {
-        if meta.len() == SENSOR_BYTES.len() as u64 {
-            return Some(temp);
-        }
+    let mut tag = 0xcbf2_9ce4_8422_2325u64;
+    for byte in SENSOR_BYTES {
+        tag ^= *byte as u64;
+        tag = tag.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let temp = std::env::temp_dir().join("FOD").join("Sensors").join(format!(
+        "FOD.Sensors-{tag:016x}.exe"
+    ));
+    if temp.is_file() {
+        return Some(temp);
     }
     if let Some(parent) = temp.parent() {
         let _ = fs::create_dir_all(parent);

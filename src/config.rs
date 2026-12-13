@@ -100,7 +100,13 @@ pub struct Config {
     pub show_cpu_power: bool,
     #[serde(default = "default_true")]
     pub show_gpu_power: bool,
+    #[serde(default = "default_true")]
+    pub show_gpu_voltage: bool,
     pub show_vram: bool,
+    #[serde(default = "default_true")]
+    pub show_vram_temp: bool,
+    #[serde(default = "default_true")]
+    pub show_vram_mhz: bool,
     pub show_graph_logical: bool,
     pub show_graph_physical: bool,
     /// Live graph range: off | 1m | 5m | 15m.
@@ -149,7 +155,10 @@ impl Default for Config {
             show_power: true,
             show_cpu_power: true,
             show_gpu_power: true,
+            show_gpu_voltage: true,
             show_vram: true,
+            show_vram_temp: true,
+            show_vram_mhz: true,
             show_graph_logical: false,
             show_graph_physical: false,
             graph_range: "1m".to_owned(),
@@ -335,6 +344,46 @@ impl Config {
                 .or_insert_with(|| default_label(key).to_owned());
         }
     }
+
+    /// The only visibility source for every overlay style. Do not add per-mode copies:
+    /// Classic, Panel and Compact must all read this snapshot.
+    pub fn overlay_visibility(&self) -> OverlayVisibility {
+        OverlayVisibility {
+            cpu: self.show_cpu,
+            cpu_temp: self.show_cpu_temp,
+            cpu_mhz: self.show_cpu_mhz,
+            cpu_power: self.show_cpu_power,
+            gpu: self.show_gpu,
+            gpu_temp: self.show_gpu_temp,
+            gpu_hotspot: self.show_gpu_hotspot,
+            gpu_mhz: self.show_gpu_mhz,
+            gpu_power: self.show_gpu_power,
+            gpu_voltage: self.show_gpu_voltage,
+            vram: self.show_vram,
+            vram_temp: self.show_vram_temp,
+            vram_mhz: self.show_vram_mhz,
+            ram: self.show_ram,
+        }
+    }
+}
+
+/// Shared component/sub-metric visibility for all overlay layouts.
+#[derive(Clone, Copy, Debug)]
+pub struct OverlayVisibility {
+    pub cpu: bool,
+    pub cpu_temp: bool,
+    pub cpu_mhz: bool,
+    pub cpu_power: bool,
+    pub gpu: bool,
+    pub gpu_temp: bool,
+    pub gpu_hotspot: bool,
+    pub gpu_mhz: bool,
+    pub gpu_power: bool,
+    pub gpu_voltage: bool,
+    pub vram: bool,
+    pub vram_temp: bool,
+    pub vram_mhz: bool,
+    pub ram: bool,
 }
 
 pub fn config_path() -> Option<PathBuf> {
