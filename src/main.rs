@@ -2909,6 +2909,11 @@ impl FpsOverlayApp {
         };
         let cpu_power = if fresh { self.sensor_state.cpu_power_w } else { None };
         let gpu_power = if fresh { self.sensor_state.gpu_power_w } else { None };
+        let gpu_voltage = if fresh {
+            self.sensor_state.gpu_voltage_v
+        } else {
+            None
+        };
         let vram_used = if fresh {
             self.sensor_state.gpu_vram_used_mb
         } else {
@@ -2916,6 +2921,16 @@ impl FpsOverlayApp {
         };
         let vram_total = if fresh {
             self.sensor_state.gpu_vram_total_mb
+        } else {
+            None
+        };
+        let vram_temp = if fresh {
+            self.sensor_state.gpu_vram_temp_c
+        } else {
+            None
+        };
+        let vram_clock = if fresh {
+            self.sensor_state.gpu_memory_clock_mhz
         } else {
             None
         };
@@ -2945,6 +2960,9 @@ impl FpsOverlayApp {
         if let Some(power) = gpu_power {
             gpu_meta.push(format!("{power:.0} Вт"));
         }
+        if let Some(voltage) = gpu_voltage.filter(|value| *value > 0.0) {
+            gpu_meta.push(format!("{voltage:.2} В"));
+        }
 
         let ram_total_gb = self.system.total_memory() as f64 / 1024.0 / 1024.0 / 1024.0;
         let ram_used_gb = self.system.used_memory() as f64 / 1024.0 / 1024.0 / 1024.0;
@@ -2953,12 +2971,26 @@ impl FpsOverlayApp {
         } else {
             "н/д".to_owned()
         };
-        let vram_meta = match (vram_used, vram_total) {
+        let mut vram_parts = Vec::new();
+        match (vram_used, vram_total) {
             (Some(used), Some(total)) if total > 0.0 => {
-                format!("{:.1} / {:.1} ГБ", used / 1024.0, total / 1024.0)
+                vram_parts.push(format!("{:.1} / {:.1} ГБ", used / 1024.0, total / 1024.0));
             }
-            (_, Some(total)) if total > 0.0 => format!("{:.1} ГБ", total / 1024.0),
-            _ => "н/д".to_owned(),
+            (_, Some(total)) if total > 0.0 => {
+                vram_parts.push(format!("{:.1} ГБ", total / 1024.0));
+            }
+            _ => {}
+        }
+        if let Some(temp) = vram_temp {
+            vram_parts.push(format!("{temp:.0}°C"));
+        }
+        if let Some(clock) = vram_clock.filter(|value| *value > 0.0) {
+            vram_parts.push(format!("{clock:.0} МГц"));
+        }
+        let vram_meta = if vram_parts.is_empty() {
+            "н/д".to_owned()
+        } else {
+            vram_parts.join(" · ")
         };
         let vram_percent = match (vram_used, vram_total) {
             (Some(used), Some(total)) if total > 0.0 => {
