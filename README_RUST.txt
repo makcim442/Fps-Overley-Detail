@@ -29,6 +29,9 @@ three summary cards, a separate threshold card and a compact process table
 with icons. Launch blocking is now a "Block..." button with a confirmation of
 the consequences before writing to the registry. Truncated paths and process
 names show the full text in a tooltip on hover and keyboard focus.
+Version 1.10.5 also added the Stutter analysis page: live micro-stutter and
+freeze detection, probable causes, saved event slices and an optional overlay
+line.
 
 File: FOD.exe — a standalone portable executable. PresentMon and FOD.Sensors
 are embedded and extracted to %TEMP% on first launch.
@@ -161,6 +164,38 @@ While the watch list is not empty, the overlay shows a row:
 Clicking the row in move mode opens the table; in normal mode the overlay is
 click-through, so use Ctrl+Alt+V.
 
+STUTTER ANALYSIS
+----------------
+The Stutter analysis page detects freezes and micro-stutters during capture.
+It keeps a 20-second ring buffer of frame time, PresentMon CPU/GPU busy and
+wait times, display latency, CPU/GPU/RAM/VRAM load, paging and hard faults,
+disk activity, temperatures/clocks and the busiest background process.
+
+Frame time is compared with the median over the last 5 seconds:
+  micro-stutter — above 2× median;
+  stutter       — above 3× median or at least 50 ms.
+Both thresholds, the minimum stutter duration and the buffer size are
+configurable on the page. The analysis runs on a background thread.
+
+For every event the page shows a probable cause, confidence, a ±3-second
+frame-time chart, the CPU/GPU breakdown, a timeline, the checks performed and
+advice. Possible causes: GPU limit, CPU game thread, VRAM, RAM/paging, disk,
+background process (with its name), thermal/clock drop, or the game itself.
+When no hardware limit is found, the page says the game is the likely cause.
+Repeating events with a similar duration are marked with their interval,
+for example "repeats every ~42 s (possibly autosave or zone loading)".
+
+Events are saved as ±3-second numeric slices to
+%APPDATA%\FPSOverlay\events.json (maximum 200). The summary shows the number
+of micro-stutters, stutters, the worst frame and the most frequent cause; the
+list can be filtered by All / Stutters / Micro. Saved events stay available
+when analysis is disabled with the Enabled switch.
+
+With "Overlay line" enabled, the overlay shows "freeze N ms · cause" for
+5 seconds after a stutter. With "Sound" enabled, a system sound is played for
+stutters. Turning the page off stops the buffer, analysis and overlay line but
+keeps saved events.
+
 OVERLAY COLORS
 --------------
   The settings below apply to the Classic layout.
@@ -177,19 +212,16 @@ OVERLAY COLORS
 
 INTERFACE
 ---------
-  Version 1.10.5 — a dark graphite theme with a six-section sidebar:
-  Overview, Capture, Video Memory, Overlay, Graphs, WiN. The accent color
-  comes from the overlay settings. The header contains only the PresentMon
-  version and status; extra buttons were removed.
+  Version 1.10.5 — a dark graphite theme with a seven-section sidebar:
+  Overview, Capture, Overlay, Graphs, VRAM, Stutter analysis, System. The
+  accent color comes from the overlay settings. The header contains only the
+  PresentMon version and status; extra buttons were removed.
 
   Overview      — capture status, live FPS/FRAME/1%/0.1% tiles,
                   CPU/GPU/RAM/VRAM cards and a 60-second FPS history graph.
   Capture       — process search and selection, Single application/All windows
                   modes, ETW start/stop, quick relaunch of the last target,
                   hotkeys and the session event log.
-  Video Memory  — video memory control: summary, threshold, process table,
-                  Kill, Block.../Unblock (IFEO), Watch, the list of blocked
-                  applications and auto-refresh mode.
   Overlay       — layout selection (Classic, Panel, Compact), live preview on
                   a game/dark/light background, font size 8–28, background
                   transparency, shared color and presets, FPS block toggles,
@@ -200,7 +232,13 @@ INTERFACE
                   list of windows with FPS when All windows mode is enabled.
                   Off completely disables history collection and closes the
                   floating graph windows; the state is saved to the config.
-  WiN           — full hardware inventory: OS and build, motherboard and BIOS,
+  VRAM          — video memory control: summary, threshold, process table,
+                  Kill, Block.../Unblock (IFEO), Watch, the list of blocked
+                  applications and auto-refresh mode.
+  Stutter       — live micro-stutter and freeze detection with probable
+                  causes, confidence, event slices, summary, filters and
+                  advice.
+  System        — full hardware inventory: OS and build, motherboard and BIOS,
                   CPU (cores/threads, clock, socket), GPU and iGPU, RAM
                   (capacity, module count, slots, model and speed) and storage
                   with an exact type: NVMe SSD, SATA SSD, HDD or USB. The type
@@ -251,4 +289,7 @@ NOTE
   New fields in 1.10: vram_threshold_mb (threshold, MB), vram_auto_refresh
   (table auto-refresh), watch_processes (names for the watcher).
   Field in 1.10.4: graph_range — "off", "1m", "5m" or "15m".
+  Fields in 1.10.5: stutter_enabled, stutter_micro_ratio,
+  stutter_freeze_ratio, stutter_min_freeze_ms, stutter_buffer_secs,
+  stutter_overlay_line and stutter_sound.
   The "My setup" button shows the full PC specifications and copies them.
