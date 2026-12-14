@@ -119,6 +119,11 @@ impl SensorReader {
             .map(|lock| lock.clone())
             .unwrap_or_default()
     }
+
+    /// Shared live snapshot for background analyzers.
+    pub fn shared(&self) -> Arc<Mutex<SensorSnapshot>> {
+        Arc::clone(&self.snapshot)
+    }
 }
 
 fn json_number(value: &serde_json::Value, key: &str) -> Option<f32> {

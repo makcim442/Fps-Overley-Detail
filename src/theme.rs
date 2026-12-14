@@ -283,7 +283,7 @@ pub enum Icon {
     Refresh,
     Info,
     Close,
-    Chevron,
+    ChevronLeft,
     Globe,
 }
 
@@ -403,8 +403,8 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             line(&[(6.0, 6.0), (18.0, 18.0)]);
             line(&[(18.0, 6.0), (6.0, 18.0)]);
         }
-        Icon::Chevron => {
-            line(&[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)]);
+        Icon::ChevronLeft => {
+            line(&[(15.0, 6.0), (9.0, 12.0), (15.0, 18.0)]);
         }
         Icon::Globe => {
             painter.circle_stroke(p(12.0, 12.0), 9.0 * s, stroke);

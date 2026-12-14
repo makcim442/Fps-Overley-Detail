@@ -19,11 +19,13 @@ hooks. Temperatures, clocks, power and VRAM are read by the bundled
 - Three overlay layouts: Classic, Panel and Compact.
 - Per-process VRAM control: terminate, block launch (IFEO), background watcher
   and auto-refresh.
-- **WiN** page: full hardware inventory — OS, motherboard, BIOS, CPU, GPU, RAM
+- **System** page: full hardware inventory — OS, motherboard, BIOS, CPU, GPU, RAM
   and storage.
+- Stutter analysis: 20-second context buffer, automatic micro-stutter and freeze
+  detection, probable causes, saved event slices and an optional overlay line.
 - Live CPU load graphs (16 logical or 8 physical threads) and FPS history.
 - Configurable colors, font size, background transparency and labels.
-- Dark graphite theme with a six-section sidebar.
+- Dark graphite theme with a seven-section sidebar.
 
 ## Quick start
 
@@ -47,17 +49,35 @@ All settings are stored in `%APPDATA%\FPSOverlay\config.json`.
 - **Capture** — process search and selection, Single application/All windows
   mode, ETW start/stop, quick relaunch of the last target, hotkeys and the
   session event log.
-- **Video Memory** — VRAM control: summary, threshold, process table, Kill,
-  Block…/Unblock (IFEO), Watch and the list of blocked applications.
 - **Overlay** — overlay layout, live preview on a game/dark/light background,
   font size 8–28, background transparency, colors and block toggles, labels,
   position and hotkeys.
 - **Graphs** — CPU load windows and an FPS graph with
   Off / 1 min / 5 min / 15 min / session ranges, plus a per-window FPS list in
   All windows mode.
-- **WiN** — OS and build, motherboard and BIOS, CPU (cores/threads, clock,
+- **VRAM** — VRAM control: summary, threshold, process table, Kill,
+  Block…/Unblock (IFEO), Watch and the list of blocked applications.
+- **Stutter analysis** — live micro-stutter and freeze detection with probable
+  causes, confidence, event slices, summary and advice.
+- **System** — OS and build, motherboard and BIOS, CPU (cores/threads, clock,
   socket), GPU and iGPU, RAM (capacity, modules, slots, model and speed) and
   storage with NVMe SSD / SATA SSD / HDD / USB type detection.
+
+## Stutter analysis
+
+The page keeps a 20-second ring buffer of frame times, PresentMon CPU/GPU busy
+and wait times, display latency, loads, VRAM/RAM, paging and disk activity,
+temperatures/clocks and the busiest background process. Frame times are compared
+with a 5-second median: spikes above 2× are micro-stutters, and frames above 3×
+or 50 ms are stutters.
+
+Each event is saved as a ±3-second slice in `%APPDATA%\FPSOverlay\events.json`
+(max 200). The detail view shows the probable cause, confidence, a frame-time
+chart, the CPU/GPU breakdown, a ±3-second timeline, the checks performed and
+advice. Repeating events with a similar duration are marked with their interval.
+The analysis runs on a background thread; the overlay can show a 5-second
+`freeze N ms · cause` line and play a sound for stutters. Detection thresholds,
+buffer size, the overlay line and sound can be changed on the page.
 
 ## Video Memory
 

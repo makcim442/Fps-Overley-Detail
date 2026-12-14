@@ -31,6 +31,19 @@ pub struct PmEvent {
     pub text: String,
 }
 
+/// One presented frame with the PresentMon v2 timing breakdown.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameContext {
+    pub at: Instant,
+    pub frame_ms: f32,
+    pub cpu_busy_ms: f32,
+    pub cpu_wait_ms: f32,
+    pub gpu_busy_ms: f32,
+    pub gpu_wait_ms: f32,
+    pub display_latency_ms: f32,
+    pub process_id: u32,
+}
+
 #[derive(Default)]
 pub struct Metrics {
     fts: VecDeque<f64>,
@@ -153,6 +166,7 @@ impl PresentMonRunner {
         process: Option<String>,
         metrics: Arc<Mutex<Metrics>>,
         status_tx: Sender<PmEvent>,
+        frames: Option<Sender<FrameContext>>,
     ) -> Result<Self, String> {
         let mut command = Command::new(&exe);
         command.arg("--output_stdout");
@@ -164,9 +178,7 @@ impl PresentMonRunner {
             .arg("--stop_existing_session")
             .arg("--terminate_on_proc_exit")
             .arg("--v2_metrics")
-            .arg("--no_track_gpu")
             .arg("--no_track_input")
-            .arg("--no_track_display")
             .arg("--session_name")
             .arg(SESSION_NAME)
             .stdin(Stdio::null())
@@ -206,6 +218,7 @@ impl PresentMonRunner {
                     process_for_thread,
                     metrics,
                     tx,
+                    frames,
                     thread_stop,
                     thread_child,
                 );
@@ -234,6 +247,7 @@ fn read_presentmon(
     process: Option<String>,
     metrics: Arc<Mutex<Metrics>>,
     tx: Sender<PmEvent>,
+    frames: Option<Sender<FrameContext>>,
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
 ) {
@@ -247,6 +261,12 @@ fn read_presentmon(
     let mut header: Option<Vec<String>> = None;
     let mut idx_ft: Option<usize> = None;
     let mut idx_app: Option<usize> = None;
+    let mut idx_cpu_busy: Option<usize> = None;
+    let mut idx_cpu_wait: Option<usize> = None;
+    let mut idx_gpu_busy: Option<usize> = None;
+    let mut idx_gpu_wait: Option<usize> = None;
+    let mut idx_display: Option<usize> = None;
+    let mut idx_pid: Option<usize> = None;
 
     for record in csv.records() {
         if stop.load(Ordering::SeqCst) {
@@ -266,6 +286,12 @@ fn read_presentmon(
             }
             idx_ft = cells.iter().position(|c| c == "FrameTime");
             idx_app = cells.iter().position(|c| c == "Application");
+            idx_cpu_busy = cells.iter().position(|c| c == "CPUBusy");
+            idx_cpu_wait = cells.iter().position(|c| c == "CPUWait");
+            idx_gpu_busy = cells.iter().position(|c| c == "GPUBusy");
+            idx_gpu_wait = cells.iter().position(|c| c == "GPUWait");
+            idx_display = cells.iter().position(|c| c == "DisplayLatency");
+            idx_pid = cells.iter().position(|c| c == "ProcessID");
             header = Some(cells);
             if idx_ft.is_none() {
                 let _ = tx.send(PmEvent {
@@ -308,6 +334,19 @@ fn read_presentmon(
             if let Ok(mut metrics) = metrics.lock() {
                 metrics.add_frame(ft, key);
             }
+            if let Some(tx) = &frames {
+                let frame = FrameContext {
+                    at: Instant::now(),
+                    frame_ms: ft as f32,
+                    cpu_busy_ms: cell_f32(&row, idx_cpu_busy),
+                    cpu_wait_ms: cell_f32(&row, idx_cpu_wait),
+                    gpu_busy_ms: cell_f32(&row, idx_gpu_busy),
+                    gpu_wait_ms: cell_f32(&row, idx_gpu_wait),
+                    display_latency_ms: cell_f32(&row, idx_display),
+                    process_id: cell_f32(&row, idx_pid).max(0.0) as u32,
+                };
+                let _ = tx.send(frame);
+            }
         }
     }
 
@@ -347,6 +386,14 @@ fn read_presentmon(
         });
     }
     cleanup_session();
+}
+
+fn cell_f32(row: &[String], index: Option<usize>) -> f32 {
+    index
+        .and_then(|index| row.get(index))
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0)
 }
 
 fn app_key(name: &str) -> u64 {

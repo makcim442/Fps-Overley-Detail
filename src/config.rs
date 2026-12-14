@@ -17,6 +17,22 @@ fn default_true() -> bool {
     true
 }
 
+fn default_stutter_micro_ratio() -> f32 {
+    2.0
+}
+
+fn default_stutter_freeze_ratio() -> f32 {
+    3.0
+}
+
+fn default_stutter_min_freeze_ms() -> f32 {
+    50.0
+}
+
+fn default_stutter_buffer_secs() -> u32 {
+    20
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GraphWindowConfig {
@@ -154,6 +170,27 @@ pub struct Config {
     pub vram_auto_refresh: bool,
     /// Process names watched by the background watcher.
     pub watch_processes: Vec<String>,
+    /// Stutter analysis master switch.
+    #[serde(default = "default_true")]
+    pub stutter_enabled: bool,
+    /// Micro-stutter threshold as a multiple of the 5 s median frame time.
+    #[serde(default = "default_stutter_micro_ratio")]
+    pub stutter_micro_ratio: f32,
+    /// Freeze threshold as a multiple of the 5 s median frame time.
+    #[serde(default = "default_stutter_freeze_ratio")]
+    pub stutter_freeze_ratio: f32,
+    /// Any frame at least this long is a freeze, regardless of the median.
+    #[serde(default = "default_stutter_min_freeze_ms")]
+    pub stutter_min_freeze_ms: f32,
+    /// Context ring length, seconds.
+    #[serde(default = "default_stutter_buffer_secs")]
+    pub stutter_buffer_secs: u32,
+    /// Show the freeze line in the overlay.
+    #[serde(default = "default_true")]
+    pub stutter_overlay_line: bool,
+    /// Play a system sound on a freeze.
+    #[serde(default)]
+    pub stutter_sound: bool,
 }
 
 impl Default for Config {
@@ -205,6 +242,13 @@ impl Default for Config {
             vram_threshold_mb: 300,
             vram_auto_refresh: false,
             watch_processes: Vec::new(),
+            stutter_enabled: true,
+            stutter_micro_ratio: 2.0,
+            stutter_freeze_ratio: 3.0,
+            stutter_min_freeze_ms: 50.0,
+            stutter_buffer_secs: 20,
+            stutter_overlay_line: true,
+            stutter_sound: false,
         }
     }
 }
@@ -330,6 +374,12 @@ impl Config {
         self.watch_processes
             .dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         self.watch_processes.truncate(32);
+        self.stutter_micro_ratio = self.stutter_micro_ratio.clamp(1.1, 10.0);
+        self.stutter_freeze_ratio = self
+            .stutter_freeze_ratio
+            .clamp(self.stutter_micro_ratio + 0.1, 20.0);
+        self.stutter_min_freeze_ms = self.stutter_min_freeze_ms.clamp(16.0, 1000.0);
+        self.stutter_buffer_secs = self.stutter_buffer_secs.clamp(10, 60);
     }
 
     pub fn manual_mode(&self) -> bool {
