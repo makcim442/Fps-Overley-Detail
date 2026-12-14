@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+use crate::i18n::Language;
+
 pub const DEFAULT_FONT_SIZE: i32 = 13;
 pub const DEFAULT_COLOR: &str = "#80ff00";
 pub const DEFAULT_OPACITY: i32 = 88;
@@ -37,16 +39,42 @@ impl Default for GraphWindowConfig {
 
 pub const LABEL_KEYS: [&str; 8] = ["fps", "frame", "low", "low01", "cpu", "gpu", "vram", "ram"];
 
-pub const LABEL_HINTS: [&str; 8] = [
-    "Подпись строки FPS, до 32 символов",
-    "Подпись времени кадра, до 32 символов",
-    "Подпись 1% low, до 32 символов",
-    "Подпись 0.1% low, до 32 символов",
-    "Название процессора, до 32 символов",
-    "Название видеокарты, до 32 символов",
-    "Подпись видеопамяти, до 32 символов",
-    "Название оперативной памяти, до 32 символов",
-];
+pub fn label_hints() -> [&'static str; 8] {
+    [
+        tr!(
+            "FPS row label, up to 32 characters",
+            "Подпись строки FPS, до 32 символов"
+        ),
+        tr!(
+            "Frame time row label, up to 32 characters",
+            "Подпись времени кадра, до 32 символов"
+        ),
+        tr!(
+            "1% low label, up to 32 characters",
+            "Подпись 1% low, до 32 символов"
+        ),
+        tr!(
+            "0.1% low label, up to 32 characters",
+            "Подпись 0.1% low, до 32 символов"
+        ),
+        tr!(
+            "CPU name, up to 32 characters",
+            "Название процессора, до 32 символов"
+        ),
+        tr!(
+            "GPU name, up to 32 characters",
+            "Название видеокарты, до 32 символов"
+        ),
+        tr!(
+            "VRAM label, up to 32 characters",
+            "Подпись видеопамяти, до 32 символов"
+        ),
+        tr!(
+            "RAM name, up to 32 characters",
+            "Название оперативной памяти, до 32 символов"
+        ),
+    ]
+}
 
 pub fn default_label(key: &str) -> &'static str {
     match key {
@@ -66,6 +94,9 @@ pub fn default_label(key: &str) -> &'static str {
 #[serde(default)]
 pub struct Config {
     pub process: String,
+    /// UI language. Missing keys in older configs fall back to English.
+    #[serde(default)]
+    pub language: Language,
     pub font_size: i32,
     pub color: String,
     /// Per-block colors. An empty string means the shared `color` is used.
@@ -129,6 +160,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             process: String::new(),
+            language: Language::English,
             font_size: DEFAULT_FONT_SIZE,
             color: DEFAULT_COLOR.to_owned(),
             color_cpu: String::new(),
@@ -179,6 +211,12 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Self {
+        let cfg = Self::load_from_disk();
+        crate::i18n::set(cfg.language);
+        cfg
+    }
+
+    fn load_from_disk() -> Self {
         let Some(path) = config_path() else {
             return Self::default();
         };
@@ -426,13 +464,13 @@ pub fn hex_to_rgb(text: &str) -> (u8, u8, u8) {
 pub fn validate_label(text: &str) -> Result<String, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("Введите значение".to_owned());
+        return Err(tr!("Enter a value", "Введите значение").to_owned());
     }
     if trimmed.chars().count() > 32 {
-        return Err("Не более 32 символов".to_owned());
+        return Err(tr!("No more than 32 characters", "Не более 32 символов").to_owned());
     }
     if trimmed.chars().any(|c| c.is_control()) {
-        return Err("Недопустимые символы".to_owned());
+        return Err(tr!("Invalid characters", "Недопустимые символы").to_owned());
     }
     Ok(trimmed.to_owned())
 }

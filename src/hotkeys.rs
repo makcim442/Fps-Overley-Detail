@@ -25,13 +25,13 @@ impl Hotkeys {
         let vram = HotKey::new(Some(mods), Code::KeyV);
         let mut error = None;
         if let Err(err) = manager.register(overlay) {
-            error = Some(format!("Ctrl+Alt+F не зарегистрирована: {err}"));
+            error = Some(tr_fmt!("Ctrl+Alt+F failed to register: {err}", "Ctrl+Alt+F не зарегистрирована: {err}"));
         }
         if let Err(err) = manager.register(moving) {
-            error = Some(format!("Ctrl+Alt+M не зарегистрирована: {err}"));
+            error = Some(tr_fmt!("Ctrl+Alt+M failed to register: {err}", "Ctrl+Alt+M не зарегистрирована: {err}"));
         }
         if let Err(err) = manager.register(vram) {
-            error = Some(format!("Ctrl+Alt+V не зарегистрирована: {err}"));
+            error = Some(tr_fmt!("Ctrl+Alt+V failed to register: {err}", "Ctrl+Alt+V не зарегистрирована: {err}"));
         }
         Ok(Self {
             _manager: manager,

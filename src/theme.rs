@@ -284,6 +284,7 @@ pub enum Icon {
     Info,
     Close,
     Chevron,
+    Globe,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32, width: f32) {
@@ -404,6 +405,23 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
         }
         Icon::Chevron => {
             line(&[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)]);
+        }
+        Icon::Globe => {
+            painter.circle_stroke(p(12.0, 12.0), 9.0 * s, stroke);
+            line(&[(3.0, 12.0), (21.0, 12.0)]);
+            for side in [-1.0f32, 1.0] {
+                painter.add(egui::Shape::line(
+                    (0..=24)
+                        .map(|i| {
+                            let t = i as f32 / 24.0;
+                            let y = 3.0 + t * 18.0;
+                            let x = 12.0 + side * (t * std::f32::consts::PI).sin() * 5.0;
+                            p(x, y)
+                        })
+                        .collect::<Vec<_>>(),
+                    stroke,
+                ));
+            }
         }
     }
 }
@@ -999,7 +1017,7 @@ pub fn chip_color_available(
     if available {
         return chip_color(ui, label, on, color);
     }
-    let text = "нет данных";
+    let text = tr!("no data", "нет данных");
     let width = (text.chars().count() as f32 * 5.4 + 12.0).max(31.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 19.0), Sense::hover());
     let painter = ui.painter();
@@ -1017,7 +1035,7 @@ pub fn chip_color_available(
         FontId::new(8.0, FontFamily::Monospace),
         FAINT,
     );
-    let _ = response.on_hover_text("Датчик недоступен");
+    let _ = response.on_hover_text(tr!("Sensor unavailable", "Датчик недоступен"));
     false
 }
 
@@ -1372,7 +1390,7 @@ pub fn mini_chart(
             painter.text(
                 area.center(),
                 Align2::CENTER_CENTER,
-                "Данные появятся после старта захвата",
+                tr!("Data will appear after capture starts", "Данные появятся после старта захвата"),
                 FontId::new(9.0, FontFamily::Proportional),
                 FAINT,
             );
@@ -1481,7 +1499,7 @@ pub fn graph_card(
             painter.text(
                 area.center(),
                 Align2::CENTER_CENTER,
-                "Нет данных — запустите захват",
+                tr!("No data — start capture", "Нет данных — запустите захват"),
                 FontId::new(9.0, FontFamily::Proportional),
                 FAINT,
             );
@@ -1718,7 +1736,7 @@ pub fn color_dot(ui: &mut Ui, color: &mut Color32, size: f32) -> bool {
             ui.set_min_width(232.0);
             ui.spacing_mut().slider_width = 208.0;
             ui.label(
-                RichText::new("Цвет блока")
+                RichText::new(tr!("Block color", "Цвет блока"))
                     .size(10.0)
                     .color(MUTED)
                     .family(semibold_family()),
@@ -1911,4 +1929,60 @@ pub fn mode_tile(ui: &mut Ui, width: f32, title: &str, subtitle: &str, active: b
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response.clicked()
+}
+
+/// Compact globe button with an English / Русский menu.
+pub fn language_button(ui: &mut Ui, current: crate::i18n::Language) -> Option<crate::i18n::Language> {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(54.0, 24.0), Sense::click());
+    let painter = ui.painter();
+    let hovered = response.hovered();
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(7),
+        if hovered { CARD2 } else { CARD },
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0, if hovered { with_alpha(accent(), 110) } else { BORDER_SOFT }),
+        egui::StrokeKind::Inside,
+    );
+    paint_icon(
+        &painter.with_clip_rect(rect),
+        Rect::from_center_size(rect.left_center() + Vec2::new(14.0, 0.0), Vec2::splat(13.0)),
+        Icon::Globe,
+        if hovered { accent() } else { MUTED },
+        1.5,
+    );
+    painter.text(
+        rect.left_center() + Vec2::new(25.0, 0.0),
+        Align2::LEFT_CENTER,
+        current.code(),
+        FontId::new(9.0, semibold_family()),
+        TEXT,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let mut selected = None;
+    egui::Popup::menu(&response).show(|ui| {
+        ui.set_min_width(118.0);
+        if ui
+            .selectable_label(current == crate::i18n::Language::English, "English")
+            .clicked()
+        {
+            selected = Some(crate::i18n::Language::English);
+            ui.close();
+        }
+        if ui
+            .selectable_label(current == crate::i18n::Language::Russian, "Русский")
+            .clicked()
+        {
+            selected = Some(crate::i18n::Language::Russian);
+            ui.close();
+        }
+    });
+    response.on_hover_text(tr!("Language", "Язык"));
+    selected
 }

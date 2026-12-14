@@ -7,8 +7,9 @@ live CPU/GPU/VRAM sensors. Frames are captured through ETW (Intel PresentMon
 memory are read by the bundled FOD.Sensors.exe helper built on
 LibreHardwareMonitorLib + PawnIO.
 
-The application interface is currently in Russian; this repository and its
-documentation are in English. UI names below are translated for convenience.
+The application interface is in English by default and can be switched to
+Russian with the globe button in the sidebar; this repository and its
+documentation are in English. UI names below are in English.
 
 Version 1.10 added the Video Memory page: per-process video memory control,
 process termination, launch blocking through IFEO and a background watcher.

@@ -184,7 +184,7 @@ impl PresentMonRunner {
             guard
                 .as_mut()
                 .and_then(|c| c.stdout.take())
-                .ok_or_else(|| "Не удалось открыть поток PresentMon".to_owned())?
+                .ok_or_else(|| tr!("Failed to open the PresentMon stream", "Не удалось открыть поток PresentMon").to_owned())?
         };
 
         let thread_child = Arc::clone(&child);
@@ -192,10 +192,10 @@ impl PresentMonRunner {
         let process_for_thread = process.clone();
         let tx = status_tx.clone();
 
-        let target_text = process.clone().unwrap_or_else(|| "все окна".to_owned());
+        let target_text = process.clone().unwrap_or_else(|| tr!("all windows", "все окна").to_owned());
         let _ = tx.send(PmEvent {
             kind: StatusKind::Starting,
-            text: format!("Ожидание кадров: {target_text}"),
+            text: tr_fmt!("Waiting for frames: {target_text}", "Ожидание кадров: {target_text}"),
         });
 
         thread::Builder::new()
@@ -270,14 +270,14 @@ fn read_presentmon(
             if idx_ft.is_none() {
                 let _ = tx.send(PmEvent {
                     kind: StatusKind::Error,
-                    text: "PresentMon вернул неожиданный формат CSV".to_owned(),
+                    text: tr!("PresentMon returned an unexpected CSV format", "PresentMon вернул неожиданный формат CSV").to_owned(),
                 });
                 break;
             }
-            let target_text = process.clone().unwrap_or_else(|| "все окна".to_owned());
+            let target_text = process.clone().unwrap_or_else(|| tr!("all windows", "все окна").to_owned());
             let _ = tx.send(PmEvent {
                 kind: StatusKind::Capturing,
-                text: format!("Захват: {target_text}"),
+                text: tr_fmt!("Capture: {target_text}", "Захват: {target_text}"),
             });
             continue;
         }
@@ -343,7 +343,7 @@ fn read_presentmon(
     } else {
         let _ = tx.send(PmEvent {
             kind: StatusKind::Stopped,
-            text: "PresentMon завершился (игра закрыта?)".to_owned(),
+            text: tr!("PresentMon exited (game closed?)", "PresentMon завершился (игра закрыта?)").to_owned(),
         });
     }
     cleanup_session();

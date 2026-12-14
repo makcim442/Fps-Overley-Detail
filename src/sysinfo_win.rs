@@ -38,7 +38,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
 
-const UNKNOWN: &str = "Неизвестно";
+fn unknown() -> &'static str {
+    tr!("Unknown", "Неизвестно")
+}
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
@@ -60,18 +62,18 @@ pub struct SystemSummary {
 impl Default for SystemSummary {
     fn default() -> Self {
         Self {
-            cpu_full: UNKNOWN.to_owned(),
-            cpu_short: UNKNOWN.to_owned(),
+            cpu_full: unknown().to_owned(),
+            cpu_short: unknown().to_owned(),
             cpu_extra: String::new(),
-            gpu_full: UNKNOWN.to_owned(),
-            gpu_main: UNKNOWN.to_owned(),
-            gpu_short: UNKNOWN.to_owned(),
-            ram: UNKNOWN.to_owned(),
+            gpu_full: unknown().to_owned(),
+            gpu_main: unknown().to_owned(),
+            gpu_short: unknown().to_owned(),
+            ram: unknown().to_owned(),
             ram_speed_mhz: 0,
-            board: UNKNOWN.to_owned(),
-            board_short: UNKNOWN.to_owned(),
-            os_full: UNKNOWN.to_owned(),
-            os_short: UNKNOWN.to_owned(),
+            board: unknown().to_owned(),
+            board_short: unknown().to_owned(),
+            os_full: unknown().to_owned(),
+            os_short: unknown().to_owned(),
         }
     }
 }
@@ -169,12 +171,12 @@ fn get_os_full() -> String {
     let (product, display, build, ubr) = os_parts();
     let mut parts = vec![product];
     if !display.is_empty() {
-        parts.push(format!("версия {display}"));
+        parts.push(tr_fmt!("version {display}", "версия {display}"));
     }
     if !build.is_empty() {
         let build_text = match ubr {
-            Some(ubr) => format!("сборка {build}.{ubr}"),
-            None => format!("сборка {build}"),
+            Some(ubr) => tr_fmt!("build {build}.{ubr}", "сборка {build}.{ubr}"),
+            None => tr_fmt!("build {build}", "сборка {build}"),
         };
         parts.push(build_text);
     }
@@ -256,7 +258,7 @@ fn board_short(manufacturer: &str, product: &str) -> String {
     } else if !man.is_empty() {
         man.to_owned()
     } else {
-        UNKNOWN.to_owned()
+        unknown().to_owned()
     }
 }
 
@@ -266,7 +268,7 @@ pub fn collect_summary() -> SystemSummary {
         "ProcessorNameString",
     )
     .or_else(|| std::env::var("PROCESSOR_IDENTIFIER").ok())
-    .unwrap_or_else(|| UNKNOWN.to_owned())
+    .unwrap_or_else(|| unknown().to_owned())
     .trim()
     .to_owned();
 
@@ -276,34 +278,34 @@ pub fn collect_summary() -> SystemSummary {
     let logical = system.cpus().len();
     let physical = System::physical_core_count().unwrap_or(0);
     let cpu_extra = if physical > 0 && logical > 0 {
-        format!("{physical} ядер / {logical} потоков")
+        tr_fmt!("{physical} cores / {logical} threads", "{physical} ядер / {logical} потоков")
     } else {
         String::new()
     };
 
     let gpus = get_gpu_names();
     let gpu_full = if gpus.is_empty() {
-        UNKNOWN.to_owned()
+        unknown().to_owned()
     } else {
         gpus.join(", ")
     };
     let gpu_main = gpus
         .first()
         .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|| UNKNOWN.to_owned());
+        .unwrap_or_else(|| unknown().to_owned());
     let gpu_short = gpus
         .first()
         .map(|s| short_gpu(s))
-        .unwrap_or_else(|| UNKNOWN.to_owned());
+        .unwrap_or_else(|| unknown().to_owned());
 
     let total_bytes = system.total_memory();
     let ram = if total_bytes > 0 {
-        format!(
-            "{} ГБ",
+        tr_fmt!(
+            "{} GB", "{} ГБ",
             (total_bytes as f64 / 1024.0 / 1024.0 / 1024.0).round() as u64
         )
     } else {
-        UNKNOWN.to_owned()
+        unknown().to_owned()
     };
 
     let board_man =
@@ -314,7 +316,7 @@ pub fn collect_summary() -> SystemSummary {
         .trim()
         .to_owned();
     let board = if board.is_empty() {
-        UNKNOWN.to_owned()
+        unknown().to_owned()
     } else {
         board
     };
@@ -722,10 +724,10 @@ fn inventory_from_json(value: &serde_json::Value) -> HardwareInventory {
         format!("{build}.{ubr}")
     };
     let mut os_arch = field_str(value, "osArch");
-    if os_arch.eq_ignore_ascii_case("64-bit") {
-        os_arch = "64-разрядная".to_owned();
-    } else if os_arch.eq_ignore_ascii_case("32-bit") {
-        os_arch = "32-разрядная".to_owned();
+    if os_arch.eq_ignore_ascii_case("64-bit") || os_arch == "64-разрядная" {
+        os_arch = tr!("64-bit", "64-разрядная").to_owned();
+    } else if os_arch.eq_ignore_ascii_case("32-bit") || os_arch == "32-разрядная" {
+        os_arch = tr!("32-bit", "32-разрядная").to_owned();
     }
 
     let mut gpus = Vec::new();
@@ -839,12 +841,12 @@ fn inventory_from_json(value: &serde_json::Value) -> HardwareInventory {
         ram_modules,
         disks,
         board: if board.is_empty() {
-            "Неизвестно".to_owned()
+            tr!("Unknown", "Неизвестно").to_owned()
         } else {
             board
         },
         bios: if bios.is_empty() {
-            "Неизвестно".to_owned()
+            tr!("Unknown", "Неизвестно").to_owned()
         } else {
             bios
         },
@@ -869,7 +871,7 @@ fn fallback_inventory() -> HardwareInventory {
         os_name: summary.os_full,
         os_version: summary.os_short,
         os_build: String::new(),
-        os_arch: "64-разрядная".to_owned(),
+        os_arch: tr!("64-bit", "64-разрядная").to_owned(),
         cpu_name: summary.cpu_full,
         cpu_cores: cores,
         cpu_threads: threads,
@@ -888,8 +890,8 @@ fn fallback_inventory() -> HardwareInventory {
         ram_modules: Vec::new(),
         disks: Vec::new(),
         board: summary.board,
-        bios: "Неизвестно".to_owned(),
-        source: "локальный опрос".to_owned(),
+        bios: tr!("Unknown", "Неизвестно").to_owned(),
+        source: tr!("local polling", "локальный опрос").to_owned(),
     }
 }
 
@@ -1022,7 +1024,7 @@ fn disk_kind(media: &str, bus: &str, spindle: u64, device_id: u32, model: &str) 
         None if nvme => "NVMe SSD",
         None if usb => "USB",
         None if sata => "SATA",
-        None => "Накопитель",
+        None => tr!("Drive", "Накопитель"),
     };
     base.to_owned()
 }
