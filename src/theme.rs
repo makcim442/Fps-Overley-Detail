@@ -1,11 +1,11 @@
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Label,
-    Layout, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2,
-};
 use eframe::egui::epaint::Hsva;
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
+    Label, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2,
+};
 
 // ---------------------------------------------------------------------------
 // Graphite + accent palette
@@ -317,7 +317,13 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             line(&[(19.0, 12.0), (22.0, 12.0)]);
         }
         Icon::Layers => {
-            line(&[(12.0, 3.0), (3.0, 8.0), (12.0, 13.0), (21.0, 8.0), (12.0, 3.0)]);
+            line(&[
+                (12.0, 3.0),
+                (3.0, 8.0),
+                (12.0, 13.0),
+                (21.0, 8.0),
+                (12.0, 3.0),
+            ]);
             line(&[(3.0, 12.0), (12.0, 17.0), (21.0, 12.0)]);
             line(&[(3.0, 16.0), (12.0, 21.0), (21.0, 16.0)]);
         }
@@ -519,13 +525,7 @@ pub fn section_title(ui: &mut Ui, text: &str) {
 }
 
 /// Compact collapsible section: the whole header row is clickable.
-pub fn section(
-    ui: &mut Ui,
-    id: &str,
-    title: &str,
-    default_open: bool,
-    add: impl FnOnce(&mut Ui),
-) {
+pub fn section(ui: &mut Ui, id: &str, title: &str, default_open: bool, add: impl FnOnce(&mut Ui)) {
     let id = ui.make_persistent_id(("fod_section", id));
     let mut open = ui
         .ctx()
@@ -539,8 +539,7 @@ pub fn section(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let width = ui.available_width();
-            let (header, response) =
-                ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+            let (header, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
             let painter = ui.painter();
             if response.hovered() {
                 painter.rect_filled(header, CornerRadius::same(7), Color32::from_white_alpha(4));
@@ -620,15 +619,16 @@ pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, active: bool) -> bool {
     if active {
         painter.rect_filled(rect, CornerRadius::same(9), with_alpha(accent(), 25));
         painter.rect_filled(
-            Rect::from_min_size(
-                rect.left_top() + Vec2::new(0.0, 9.0),
-                Vec2::new(2.0, 18.0),
-            ),
+            Rect::from_min_size(rect.left_top() + Vec2::new(0.0, 9.0), Vec2::new(2.0, 18.0)),
             CornerRadius::same(1),
             accent(),
         );
     } else if response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(9), Color32::from_rgb(0x14, 0x1a, 0x21));
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(9),
+            Color32::from_rgb(0x14, 0x1a, 0x21),
+        );
     }
     let icon_rect = Rect::from_center_size(
         egui::pos2(rect.left() + 19.0, rect.center().y),
@@ -682,7 +682,11 @@ pub fn segmented(ui: &mut Ui, id: &str, options: &[&str], selected: usize) -> Op
     let width = widths.iter().sum::<f32>() + 6.0 + options.len().saturating_sub(1) as f32 * 2.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(9), Color32::from_rgb(0x0f, 0x14, 0x1a));
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(9),
+        Color32::from_rgb(0x0f, 0x14, 0x1a),
+    );
     painter.rect_stroke(
         rect,
         CornerRadius::same(9),
@@ -701,9 +705,17 @@ pub fn segmented(ui: &mut Ui, id: &str, options: &[&str], selected: usize) -> Op
         );
         let active = index == selected;
         if active {
-            painter.rect_filled(btn, CornerRadius::same(6), Color32::from_rgb(0x20, 0x28, 0x33));
+            painter.rect_filled(
+                btn,
+                CornerRadius::same(6),
+                Color32::from_rgb(0x20, 0x28, 0x33),
+            );
         } else if response.hovered() {
-            painter.rect_filled(btn, CornerRadius::same(6), Color32::from_rgb(0x17, 0x1d, 0x25));
+            painter.rect_filled(
+                btn,
+                CornerRadius::same(6),
+                Color32::from_rgb(0x17, 0x1d, 0x25),
+            );
         }
         painter.text(
             btn.center(),
@@ -745,7 +757,11 @@ pub fn system_card(
         egui::StrokeKind::Inside,
     );
     let icon_rect = Rect::from_min_size(rect.left_top() + Vec2::new(11.0, 14.0), Vec2::splat(27.0));
-    painter.rect_filled(icon_rect, CornerRadius::same(8), Color32::from_rgb(0x1a, 0x22, 0x2c));
+    painter.rect_filled(
+        icon_rect,
+        CornerRadius::same(8),
+        Color32::from_rgb(0x1a, 0x22, 0x2c),
+    );
     painter.rect_stroke(
         icon_rect,
         CornerRadius::same(8),
@@ -777,11 +793,7 @@ pub fn system_card(
         FontId::new(8.5, FontFamily::Proportional),
         FAINT,
     );
-    painter.circle_filled(
-        egui::pos2(rect.right() - 12.0, rect.center().y),
-        2.6,
-        color,
-    );
+    painter.circle_filled(egui::pos2(rect.right() - 12.0, rect.center().y), 2.6, color);
 }
 
 pub fn pill(ui: &mut Ui, text: &str, color: Color32) {
@@ -831,7 +843,14 @@ fn paint_switch(
         painter.rect_stroke(
             track,
             CornerRadius::same(9),
-            Stroke::new(1.0, if enabled { BORDER } else { with_alpha(BORDER, 90) }),
+            Stroke::new(
+                1.0,
+                if enabled {
+                    BORDER
+                } else {
+                    with_alpha(BORDER, 90)
+                },
+            ),
             egui::StrokeKind::Inside,
         );
     }
@@ -876,7 +895,14 @@ pub fn toggle_color(ui: &mut Ui, on: &mut bool, label: &str, color: Color32) -> 
         egui::pos2(rect.right() - 36.0, rect.center().y - 9.0),
         Vec2::new(36.0, 18.0),
     );
-    paint_switch(painter, track, *on, color, ui.is_enabled(), response.hovered());
+    paint_switch(
+        painter,
+        track,
+        *on,
+        color,
+        ui.is_enabled(),
+        response.hovered(),
+    );
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -920,14 +946,28 @@ pub fn toggle_tile(ui: &mut Ui, label: &str, on: &mut bool, color: Color32) -> b
     painter.rect_stroke(
         rect,
         CornerRadius::same(8),
-        Stroke::new(1.0, if *on { with_alpha(color, 34) } else { BORDER_SOFT }),
+        Stroke::new(
+            1.0,
+            if *on {
+                with_alpha(color, 34)
+            } else {
+                BORDER_SOFT
+            },
+        ),
         egui::StrokeKind::Inside,
     );
     let switch_rect = Rect::from_center_size(
         egui::pos2(rect.right() - 24.0, rect.center().y),
         Vec2::new(30.0, 17.0),
     );
-    paint_switch(painter, switch_rect, *on, color, ui.is_enabled(), response.hovered());
+    paint_switch(
+        painter,
+        switch_rect,
+        *on,
+        color,
+        ui.is_enabled(),
+        response.hovered(),
+    );
     let text_rect = Rect::from_min_max(
         rect.left_top() + Vec2::new(9.0, 0.0),
         egui::pos2(rect.right() - 43.0, rect.bottom()),
@@ -937,7 +977,11 @@ pub fn toggle_tile(ui: &mut Ui, label: &str, on: &mut bool, color: Color32) -> b
         Align2::LEFT_CENTER,
         label,
         FontId::new(9.5, semibold_family()),
-        if *on { Color32::from_rgb(0xc3, 0xcd, 0xd9) } else { MUTED },
+        if *on {
+            Color32::from_rgb(0xc3, 0xcd, 0xd9)
+        } else {
+            MUTED
+        },
     );
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1111,7 +1155,11 @@ pub fn metric_card(
         );
     }
     let value_pos = rect.left_top() + Vec2::new(11.0, 34.0);
-    let galley = painter.layout_no_wrap(value.to_owned(), FontId::new(27.0, FontFamily::Monospace), color);
+    let galley = painter.layout_no_wrap(
+        value.to_owned(),
+        FontId::new(27.0, FontFamily::Monospace),
+        color,
+    );
     let value_size = galley.size();
     painter.galley(value_pos, galley, color);
     if !unit.is_empty() {
@@ -1130,7 +1178,12 @@ pub fn metric_card(
         );
         let mapped: Vec<egui::Pos2> = points
             .into_iter()
-            .map(|p| egui::pos2(area.left() + p.x * area.width(), area.top() + p.y * area.height()))
+            .map(|p| {
+                egui::pos2(
+                    area.left() + p.x * area.width(),
+                    area.top() + p.y * area.height(),
+                )
+            })
             .collect();
         painter.add(egui::Shape::line(
             mapped,
@@ -1169,7 +1222,10 @@ pub fn hw_card(
     );
 
     let tag_width = (tag.chars().count() as f32 * 5.2 + 12.0).max(25.0);
-    let tag_rect = Rect::from_min_size(rect.left_top() + Vec2::new(12.0, 9.0), Vec2::new(tag_width, 17.0));
+    let tag_rect = Rect::from_min_size(
+        rect.left_top() + Vec2::new(12.0, 9.0),
+        Vec2::new(tag_width, 17.0),
+    );
     painter.rect_filled(tag_rect, CornerRadius::same(5), with_alpha(color, 28));
     painter.rect_stroke(
         tag_rect,
@@ -1229,7 +1285,11 @@ pub fn hw_card(
         rect.left_top() + Vec2::new(12.0, 39.0),
         Vec2::new(rect.width() - 24.0, 3.0),
     );
-    painter.rect_filled(bar, CornerRadius::same(2), Color32::from_rgb(0x21, 0x29, 0x34));
+    painter.rect_filled(
+        bar,
+        CornerRadius::same(2),
+        Color32::from_rgb(0x21, 0x29, 0x34),
+    );
     if let Some(percent) = percent {
         let load = (percent / 100.0).clamp(0.0, 1.0);
         if load > 0.0 {
@@ -1315,14 +1375,7 @@ fn chart_grid(painter: &egui::Painter, area: Rect, max: f32, suffix: &str) {
     }
 }
 
-pub fn mini_chart(
-    ui: &mut Ui,
-    title: &str,
-    fps: &[f32],
-    low: &[f32],
-    right: &str,
-    height: f32,
-) {
+pub fn mini_chart(ui: &mut Ui, title: &str, fps: &[f32], low: &[f32], right: &str, height: f32) {
     let frame = egui::Frame::NONE
         .fill(CARD)
         .stroke(Stroke::new(1.0, BORDER))
@@ -1351,8 +1404,7 @@ pub fn mini_chart(
                     3.0,
                 ));
                 ui.label(RichText::new("FPS").size(8.0).color(FAINT));
-                ui.painter()
-                    .circle_filled(sample.center(), 2.4, accent());
+                ui.painter().circle_filled(sample.center(), 2.4, accent());
             });
         });
         ui.add_space(4.0);
@@ -1373,10 +1425,7 @@ pub fn mini_chart(
         let has_fps = fps_points.len() > 1 && fps.iter().any(|value| *value > 0.0);
         if has_fps {
             paint_area_fill(&painter, &fps_points, accent());
-            painter.add(egui::Shape::line(
-                fps_points,
-                Stroke::new(1.6, accent()),
-            ));
+            painter.add(egui::Shape::line(fps_points, Stroke::new(1.6, accent())));
         }
         if low_points.len() > 1 && low.iter().any(|value| *value > 0.0) {
             painter.add(egui::Shape::dashed_line(
@@ -1390,7 +1439,10 @@ pub fn mini_chart(
             painter.text(
                 area.center(),
                 Align2::CENTER_CENTER,
-                tr!("Data will appear after capture starts", "Данные появятся после старта захвата"),
+                tr!(
+                    "Data will appear after capture starts",
+                    "Данные появятся после старта захвата"
+                ),
                 FontId::new(9.0, FontFamily::Proportional),
                 FAINT,
             );
@@ -1577,7 +1629,11 @@ pub fn process_row(
             Color32::WHITE,
         );
     } else {
-        painter.rect_filled(icon, CornerRadius::same(5), Color32::from_rgb(0x1c, 0x24, 0x2e));
+        painter.rect_filled(
+            icon,
+            CornerRadius::same(5),
+            Color32::from_rgb(0x1c, 0x24, 0x2e),
+        );
         painter.text(
             icon.center(),
             Align2::CENTER_CENTER,
@@ -1682,7 +1738,11 @@ pub fn slider_row(
         egui::pos2(track.left() - 5.0, rect.top()),
         egui::pos2(track.right() + 5.0, rect.bottom()),
     );
-    let response = ui.interact(interaction, ui.id().with(("fod_slider", label)), Sense::click_and_drag());
+    let response = ui.interact(
+        interaction,
+        ui.id().with(("fod_slider", label)),
+        Sense::click_and_drag(),
+    );
     let mut changed = false;
     if response.dragged() || response.clicked() {
         if let Some(pointer) = response.interact_pointer_pos() {
@@ -1763,9 +1823,17 @@ pub fn preset_dot(ui: &mut Ui, color: Color32, selected: bool) -> bool {
     }
     painter.circle_filled(center, 6.5, color);
     if selected {
-        painter.circle_stroke(center, 8.5, Stroke::new(1.2, Color32::from_white_alpha(190)));
+        painter.circle_stroke(
+            center,
+            8.5,
+            Stroke::new(1.2, Color32::from_white_alpha(190)),
+        );
     } else {
-        painter.circle_stroke(center, 8.5, Stroke::new(1.0, Color32::from_rgb(0x30, 0x3a, 0x48)));
+        painter.circle_stroke(
+            center,
+            8.5,
+            Stroke::new(1.0, Color32::from_rgb(0x30, 0x3a, 0x48)),
+        );
     }
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1798,7 +1866,11 @@ pub fn comp_card<R>(
     let shown = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         let enabled = *on;
-        let text_color = if enabled { Color32::from_rgb(0xc9, 0xd3, 0xde) } else { FAINT };
+        let text_color = if enabled {
+            Color32::from_rgb(0xc9, 0xd3, 0xde)
+        } else {
+            FAINT
+        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             let tag_width = (tag.chars().count() as f32 * 5.4 + 10.0).max(25.0);
@@ -1821,12 +1893,7 @@ pub fn comp_card<R>(
             let name_width = (ui.available_width() - 70.0).max(26.0);
             ui.add_sized(
                 Vec2::new(name_width, 16.0),
-                Label::new(
-                    RichText::new(name)
-                        .size(9.5)
-                        .color(text_color),
-                )
-                .truncate(),
+                Label::new(RichText::new(name).size(9.5).color(text_color)).truncate(),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 toggled = switch_color(ui, on, *color);
@@ -1834,7 +1901,11 @@ pub fn comp_card<R>(
             });
         });
         ui.add_space(5.0);
-        let live_color = if enabled { Color32::from_rgb(0x8d, 0x99, 0xa9) } else { FAINT };
+        let live_color = if enabled {
+            Color32::from_rgb(0x8d, 0x99, 0xa9)
+        } else {
+            FAINT
+        };
         ui.add(
             Label::new(
                 RichText::new(live)
@@ -1845,9 +1916,7 @@ pub fn comp_card<R>(
             .truncate(),
         );
         ui.add_space(5.0);
-        let result = ui
-            .add_enabled_ui(enabled, |ui| body(ui, *color))
-            .inner;
+        let result = ui.add_enabled_ui(enabled, |ui| body(ui, *color)).inner;
         result
     });
     let rect = shown.response.rect;
@@ -1903,13 +1972,24 @@ pub fn mode_tile(ui: &mut Ui, width: f32, title: &str, subtitle: &str, active: b
         Align2::LEFT_TOP,
         title,
         FontId::new(10.5, semibold_family()),
-        if active { TEXT } else { Color32::from_rgb(0xe2, 0xea, 0xf3) },
+        if active {
+            TEXT
+        } else {
+            Color32::from_rgb(0xe2, 0xea, 0xf3)
+        },
     );
     let radio_center = egui::pos2(rect.right() - 17.0, rect.top() + 17.0);
     painter.circle_stroke(
         radio_center,
         6.5,
-        Stroke::new(1.0, if active { color } else { Color32::from_rgb(0x3a, 0x46, 0x55) }),
+        Stroke::new(
+            1.0,
+            if active {
+                color
+            } else {
+                Color32::from_rgb(0x3a, 0x46, 0x55)
+            },
+        ),
     );
     if active {
         painter.circle_filled(radio_center, 3.0, color);
@@ -1932,7 +2012,10 @@ pub fn mode_tile(ui: &mut Ui, width: f32, title: &str, subtitle: &str, active: b
 }
 
 /// Compact globe button with an English / Русский menu.
-pub fn language_button(ui: &mut Ui, current: crate::i18n::Language) -> Option<crate::i18n::Language> {
+pub fn language_button(
+    ui: &mut Ui,
+    current: crate::i18n::Language,
+) -> Option<crate::i18n::Language> {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(54.0, 24.0), Sense::click());
     let painter = ui.painter();
     let hovered = response.hovered();
@@ -1944,7 +2027,14 @@ pub fn language_button(ui: &mut Ui, current: crate::i18n::Language) -> Option<cr
     painter.rect_stroke(
         rect,
         CornerRadius::same(7),
-        Stroke::new(1.0, if hovered { with_alpha(accent(), 110) } else { BORDER_SOFT }),
+        Stroke::new(
+            1.0,
+            if hovered {
+                with_alpha(accent(), 110)
+            } else {
+                BORDER_SOFT
+            },
+        ),
         egui::StrokeKind::Inside,
     );
     paint_icon(

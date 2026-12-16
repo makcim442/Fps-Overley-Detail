@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 use sysinfo::{ProcessesToUpdate, System};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-    PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
+    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
+    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use winreg::RegKey;
+use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 
 use crate::sysinfo_win::is_admin;
 
@@ -173,7 +173,8 @@ impl Watchdog {
                             push_notice(
                                 &thread_notices,
                                 tr_fmt!(
-                                    "{} killed ({} VRAM)", "{} убит ({} видеопамяти)",
+                                    "{} killed ({} VRAM)",
+                                    "{} убит ({} видеопамяти)",
                                     name,
                                     format_mb(total_mb)
                                 ),
@@ -250,18 +251,10 @@ pub fn collect_report(total_hint_mb: u64) -> Result<VramReport, String> {
     }
     let mut processes = Vec::with_capacity(by_pid.len());
     for (pid, mb) in by_pid {
-        let (name, exe) = names.remove(&pid).unwrap_or_else(|| {
-            (
-                format!("pid_{pid}"),
-                None,
-            )
-        });
-        processes.push(ProcessVram {
-            pid,
-            name,
-            exe,
-            mb,
-        });
+        let (name, exe) = names
+            .remove(&pid)
+            .unwrap_or_else(|| (format!("pid_{pid}"), None));
+        processes.push(ProcessVram { pid, name, exe, mb });
     }
     processes.sort_by(|a, b| b.mb.cmp(&a.mb).then_with(|| a.name.cmp(&b.name)));
     let used_mb = adapter_dedicated_bytes
@@ -298,9 +291,7 @@ fn process_names() -> HashMap<u32, (String, Option<String>)> {
     system.refresh_processes(ProcessesToUpdate::All, true);
     for process in system.processes().values() {
         let name = process.name().to_string_lossy().to_string();
-        let exe = process
-            .exe()
-            .map(|path| path.to_string_lossy().to_string());
+        let exe = process.exe().map(|path| path.to_string_lossy().to_string());
         map.insert(process.pid().as_u32(), (name, exe));
     }
     map
@@ -315,7 +306,9 @@ fn read_gpu_counters() -> Result<GpuCounters, String> {
     let mut query: PDH_HQUERY = std::ptr::null_mut();
     unsafe {
         if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
-            return Err(tr!("failed to open PDH query", "не удалось открыть запрос PDH").to_owned());
+            return Err(
+                tr!("failed to open PDH query", "не удалось открыть запрос PDH").to_owned(),
+            );
         }
     }
     let process_path: Vec<u16> = "\\GPU Process Memory(*)\\Dedicated Usage\0"
@@ -334,7 +327,11 @@ fn read_gpu_counters() -> Result<GpuCounters, String> {
         unsafe {
             PdhCloseQuery(query);
         }
-        return Err(tr!("GPU Process Memory counter unavailable", "счётчик GPU Process Memory недоступен").to_owned());
+        return Err(tr!(
+            "GPU Process Memory counter unavailable",
+            "счётчик GPU Process Memory недоступен"
+        )
+        .to_owned());
     }
     unsafe {
         let _ = PdhCollectQueryData(query);
@@ -344,7 +341,11 @@ fn read_gpu_counters() -> Result<GpuCounters, String> {
         unsafe {
             PdhCloseQuery(query);
         }
-        return Err(tr!("failed to read GPU Process Memory", "не удалось снять показания GPU Process Memory").to_owned());
+        return Err(tr!(
+            "failed to read GPU Process Memory",
+            "не удалось снять показания GPU Process Memory"
+        )
+        .to_owned());
     }
     let process_items = unsafe { counter_items(process_counter) };
     let adapter_items = if adapter_rc == 0 {
@@ -391,7 +392,11 @@ unsafe fn counter_items(counter: PDH_HCOUNTER) -> Result<Vec<(String, f64)>, Str
             buffer.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W,
         );
         if rc != 0 {
-            return Err(tr!("failed to read counter array", "не удалось прочитать массив счётчика").to_owned());
+            return Err(tr!(
+                "failed to read counter array",
+                "не удалось прочитать массив счётчика"
+            )
+            .to_owned());
         }
         let items = std::slice::from_raw_parts(
             buffer.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
@@ -455,12 +460,20 @@ pub fn kill_process(pid: u32) -> Result<(), String> {
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
         if handle.is_null() {
-            return Err(tr!("no access to process (run as administrator)", "нет доступа к процессу (нужен запуск от админа)").to_owned());
+            return Err(tr!(
+                "no access to process (run as administrator)",
+                "нет доступа к процессу (нужен запуск от админа)"
+            )
+            .to_owned());
         }
         let ok = TerminateProcess(handle, 1);
         CloseHandle(handle);
         if ok == 0 {
-            return Err(tr!("Windows did not allow the process to be terminated", "Windows не позволила завершить процесс").to_owned());
+            return Err(tr!(
+                "Windows did not allow the process to be terminated",
+                "Windows не позволила завершить процесс"
+            )
+            .to_owned());
         }
     }
     Ok(())
@@ -497,20 +510,32 @@ pub fn is_windows_path(path: &str) -> bool {
 pub fn protected_reason(name: &str, exe: Option<&str>) -> Option<&'static str> {
     let lower = name.trim().to_lowercase();
     if SYSTEM_PROCESS_NAMES.contains(&lower.as_str()) {
-        return Some(tr!("system process, killing is forbidden", "системный процесс, убийство запрещено"));
+        return Some(tr!(
+            "system process, killing is forbidden",
+            "системный процесс, убийство запрещено"
+        ));
     }
     let Some(exe) = exe else {
-        return Some(tr!("process path unavailable — action forbidden", "путь процесса недоступен — действие запрещено"));
+        return Some(tr!(
+            "process path unavailable — action forbidden",
+            "путь процесса недоступен — действие запрещено"
+        ));
     };
     if is_windows_path(exe) {
-        return Some(tr!("file in the Windows folder — action forbidden", "файл из папки Windows — действие запрещено"));
+        return Some(tr!(
+            "file in the Windows folder — action forbidden",
+            "файл из папки Windows — действие запрещено"
+        ));
     }
     if !Path::new(exe)
         .extension()
         .map(|ext| ext.eq_ignore_ascii_case("exe"))
         .unwrap_or(false)
     {
-        return Some(tr!("not an exe file — action forbidden", "это не exe-файл — действие запрещено"));
+        return Some(tr!(
+            "not an exe file — action forbidden",
+            "это не exe-файл — действие запрещено"
+        ));
     }
     None
 }
@@ -530,46 +555,85 @@ pub fn block_process(exe: &str) -> Result<(), String> {
         return Err(tr!("administrator rights required", "нужен запуск от админа").to_owned());
     }
     if is_windows_path(exe) {
-        return Err(tr!("Files in the Windows folder cannot be blocked.", "Нельзя блокировать файлы из папки Windows.").to_owned());
+        return Err(tr!(
+            "Files in the Windows folder cannot be blocked.",
+            "Нельзя блокировать файлы из папки Windows."
+        )
+        .to_owned());
     }
     let file_name = Path::new(exe)
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
-        .ok_or_else(|| tr!("Failed to determine the exe file name.", "Не удалось определить имя exe-файла.").to_owned())?;
+        .ok_or_else(|| {
+            tr!(
+                "Failed to determine the exe file name.",
+                "Не удалось определить имя exe-файла."
+            )
+            .to_owned()
+        })?;
     if file_name.trim().is_empty() {
         return Err(tr!("Empty exe file name.", "Пустое имя exe-файла.").to_owned());
     }
     let lower = file_name.to_lowercase();
     if SYSTEM_PROCESS_NAMES.contains(&lower.as_str()) {
-        return Err(tr!("System processes cannot be blocked.", "Системные процессы блокировать запрещено.").to_owned());
+        return Err(tr!(
+            "System processes cannot be blocked.",
+            "Системные процессы блокировать запрещено."
+        )
+        .to_owned());
     }
     let own = std::env::current_exe()
         .map(|path| path.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     if !own.is_empty() && exe.to_lowercase() == own {
-        return Err(tr!("FOD itself cannot be blocked.", "Нельзя блокировать сам FOD.").to_owned());
+        return Err(tr!(
+            "FOD itself cannot be blocked.",
+            "Нельзя блокировать сам FOD."
+        )
+        .to_owned());
     }
-    let debugger = format!("\"{}\" --ifeo-block", std::env::current_exe().map_err(|err| err.to_string())?.display());
+    let debugger = format!(
+        "\"{}\" --ifeo-block",
+        std::env::current_exe()
+            .map_err(|err| err.to_string())?
+            .display()
+    );
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let ifeo = hklm
         .open_subkey_with_flags(IFEO_PATH, KEY_READ | KEY_WRITE)
         .map_err(|err| tr_fmt!("No access to IFEO: {err}", "Нет доступа к IFEO: {err}"))?;
-    let (key, _) = ifeo
-        .create_subkey(&file_name)
-        .map_err(|err| tr_fmt!("Failed to create IFEO entry: {err}", "Не удалось создать запись IFEO: {err}"))?;
+    let (key, _) = ifeo.create_subkey(&file_name).map_err(|err| {
+        tr_fmt!(
+            "Failed to create IFEO entry: {err}",
+            "Не удалось создать запись IFEO: {err}"
+        )
+    })?;
     if let Ok(existing) = key.get_value::<String, _>(IFEO_DEBUGGER) {
         if !existing.contains("--ifeo-block") {
             return Err(tr_fmt!(
-                "Another debugger is already configured for {file_name}. Remove the entry manually.", "Для {file_name} уже настроен другой отладчик. Удалите запись вручную."
+                "Another debugger is already configured for {file_name}. Remove the entry manually.",
+                "Для {file_name} уже настроен другой отладчик. Удалите запись вручную."
             ));
         }
     }
-    key.set_value(IFEO_DEBUGGER, &debugger)
-        .map_err(|err| tr_fmt!("Failed to write Debugger: {err}", "Не удалось записать Debugger: {err}"))?;
-    key.set_value(IFEO_MARKER, &1u32)
-        .map_err(|err| tr_fmt!("Failed to write FOD marker: {err}", "Не удалось записать маркер FOD: {err}"))?;
-    key.set_value(IFEO_TARGET, &exe)
-        .map_err(|err| tr_fmt!("Failed to write process path: {err}", "Не удалось записать путь процесса: {err}"))?;
+    key.set_value(IFEO_DEBUGGER, &debugger).map_err(|err| {
+        tr_fmt!(
+            "Failed to write Debugger: {err}",
+            "Не удалось записать Debugger: {err}"
+        )
+    })?;
+    key.set_value(IFEO_MARKER, &1u32).map_err(|err| {
+        tr_fmt!(
+            "Failed to write FOD marker: {err}",
+            "Не удалось записать маркер FOD: {err}"
+        )
+    })?;
+    key.set_value(IFEO_TARGET, &exe).map_err(|err| {
+        tr_fmt!(
+            "Failed to write process path: {err}",
+            "Не удалось записать путь процесса: {err}"
+        )
+    })?;
     Ok(())
 }
 
@@ -583,21 +647,36 @@ pub fn unblock_process(name: &str) -> Result<(), String> {
         .map_err(|err| tr_fmt!("No access to IFEO: {err}", "Нет доступа к IFEO: {err}"))?;
     let key = ifeo
         .open_subkey_with_flags(name, KEY_READ | KEY_WRITE)
-        .map_err(|err| tr_fmt!("IFEO entry not found: {err}", "Запись IFEO не найдена: {err}"))?;
+        .map_err(|err| {
+            tr_fmt!(
+                "IFEO entry not found: {err}",
+                "Запись IFEO не найдена: {err}"
+            )
+        })?;
     let marked = key.get_value::<u32, _>(IFEO_MARKER).unwrap_or(0);
     if marked != 1 {
-        return Err(tr!("This entry was not created by FOD — remove it manually.", "Эта запись создана не FOD — удалите её вручную.").to_owned());
+        return Err(tr!(
+            "This entry was not created by FOD — remove it manually.",
+            "Эта запись создана не FOD — удалите её вручную."
+        )
+        .to_owned());
     }
     let debugger = key
         .get_value::<String, _>(IFEO_DEBUGGER)
         .unwrap_or_default();
     if !debugger.contains("--ifeo-block") {
-        return Err(
-            tr!("The Debugger entry was changed by another program — remove it manually.", "Запись Debugger изменена другой программой — удалите её вручную.").to_owned(),
-        );
+        return Err(tr!(
+            "The Debugger entry was changed by another program — remove it manually.",
+            "Запись Debugger изменена другой программой — удалите её вручную."
+        )
+        .to_owned());
     }
-    key.delete_value(IFEO_DEBUGGER)
-        .map_err(|err| tr_fmt!("Failed to delete Debugger: {err}", "Не удалось удалить Debugger: {err}"))?;
+    key.delete_value(IFEO_DEBUGGER).map_err(|err| {
+        tr_fmt!(
+            "Failed to delete Debugger: {err}",
+            "Не удалось удалить Debugger: {err}"
+        )
+    })?;
     let _ = key.delete_value(IFEO_MARKER);
     let _ = key.delete_value(IFEO_TARGET);
     // Delete the key entirely only when no third-party values or subkeys
@@ -707,29 +786,31 @@ mod tests {
         }
 
         block_process(&exe).expect("блокировка IFEO");
-        assert!(list_ifeo_blocks()
-            .iter()
-            .any(|entry| entry.name.eq_ignore_ascii_case(name)));
+        assert!(
+            list_ifeo_blocks()
+                .iter()
+                .any(|entry| entry.name.eq_ignore_ascii_case(name))
+        );
         unblock_process(name).expect("снятие блокировки IFEO");
-        assert!(!list_ifeo_blocks()
-            .iter()
-            .any(|entry| entry.name.eq_ignore_ascii_case(name)));
+        assert!(
+            !list_ifeo_blocks()
+                .iter()
+                .any(|entry| entry.name.eq_ignore_ascii_case(name))
+        );
         {
-            let root = ifeo.open_subkey_with_flags(name, KEY_READ | KEY_WRITE).expect(
-                "ветка с PerfOptions должна остаться: удалять чужие настройки нельзя",
-            );
+            let root = ifeo
+                .open_subkey_with_flags(name, KEY_READ | KEY_WRITE)
+                .expect("ветка с PerfOptions должна остаться: удалять чужие настройки нельзя");
             assert!(root.get_value::<String, _>(IFEO_DEBUGGER).is_err());
             assert_eq!(root.get_value::<u32, _>("ForeignValue").unwrap_or(0), 42);
             let perf = root
                 .open_subkey_with_flags("PerfOptions", KEY_READ)
                 .expect("PerfOptions сохранён");
-            assert_eq!(
-                perf.get_value::<u32, _>("CpuPriorityClass").unwrap_or(0),
-                3
-            );
+            assert_eq!(perf.get_value::<u32, _>("CpuPriorityClass").unwrap_or(0), 3);
             root.delete_value("ForeignValue")
                 .expect("удаление чужого значения");
-            root.delete_subkey("PerfOptions").expect("удаление PerfOptions");
+            root.delete_subkey("PerfOptions")
+                .expect("удаление PerfOptions");
         }
         ifeo.delete_subkey(name).expect("удаление тестовой ветки");
         let _ = std::fs::remove_file(&temp);

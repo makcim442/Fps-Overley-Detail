@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::i18n::Language;
 
@@ -17,21 +17,27 @@ fn default_true() -> bool {
     true
 }
 
-fn default_stutter_micro_ratio() -> f32 {
-    2.0
+fn default_stutter_micro_ms() -> f32 {
+    25.0
 }
 
-fn default_stutter_freeze_ratio() -> f32 {
-    3.0
-}
-
-fn default_stutter_min_freeze_ms() -> f32 {
+fn default_stutter_freeze_ms() -> f32 {
     50.0
 }
 
-fn default_stutter_buffer_secs() -> u32 {
-    20
+fn default_stutter_median_extra_ms() -> f32 {
+    8.0
 }
+
+fn default_stutter_manual_hotkey() -> String {
+    "Ctrl+Alt+S".to_owned()
+}
+
+fn default_stutter_schema_version() -> u32 {
+    2
+}
+
+pub const STUTTER_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -173,24 +179,27 @@ pub struct Config {
     /// Stutter analysis master switch.
     #[serde(default = "default_true")]
     pub stutter_enabled: bool,
-    /// Micro-stutter threshold as a multiple of the 5 s median frame time.
-    #[serde(default = "default_stutter_micro_ratio")]
-    pub stutter_micro_ratio: f32,
-    /// Freeze threshold as a multiple of the 5 s median frame time.
-    #[serde(default = "default_stutter_freeze_ratio")]
-    pub stutter_freeze_ratio: f32,
-    /// Any frame at least this long is a freeze, regardless of the median.
-    #[serde(default = "default_stutter_min_freeze_ms")]
-    pub stutter_min_freeze_ms: f32,
-    /// Context ring length, seconds.
-    #[serde(default = "default_stutter_buffer_secs")]
-    pub stutter_buffer_secs: u32,
+    /// Frames at least this long (and >= median + extra) are micro-stutters.
+    #[serde(default = "default_stutter_micro_ms")]
+    pub stutter_micro_ms: f32,
+    /// Frames at least this long (and >= median + extra) are freezes.
+    #[serde(default = "default_stutter_freeze_ms")]
+    pub stutter_freeze_ms: f32,
+    /// Required margin above the prior 5 s median.
+    #[serde(default = "default_stutter_median_extra_ms")]
+    pub stutter_median_extra_ms: f32,
+    /// Configurable hotkey for "I saw a freeze".
+    #[serde(default = "default_stutter_manual_hotkey")]
+    pub stutter_manual_hotkey: String,
     /// Show the freeze line in the overlay.
     #[serde(default = "default_true")]
     pub stutter_overlay_line: bool,
     /// Play a system sound on a freeze.
     #[serde(default)]
     pub stutter_sound: bool,
+    /// One-time migration marker for the stutter settings schema.
+    #[serde(default = "default_stutter_schema_version")]
+    pub stutter_schema_version: u32,
 }
 
 impl Default for Config {
@@ -243,12 +252,13 @@ impl Default for Config {
             vram_auto_refresh: false,
             watch_processes: Vec::new(),
             stutter_enabled: true,
-            stutter_micro_ratio: 2.0,
-            stutter_freeze_ratio: 3.0,
-            stutter_min_freeze_ms: 50.0,
-            stutter_buffer_secs: 20,
+            stutter_micro_ms: 25.0,
+            stutter_freeze_ms: 50.0,
+            stutter_median_extra_ms: 8.0,
+            stutter_manual_hotkey: default_stutter_manual_hotkey(),
             stutter_overlay_line: true,
             stutter_sound: false,
+            stutter_schema_version: STUTTER_SCHEMA_VERSION,
         }
     }
 }
@@ -264,12 +274,13 @@ impl Config {
         let Some(path) = config_path() else {
             return Self::default();
         };
-        let Ok(text) = fs::read_to_string(path) else {
+        let Ok(text) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        let Some(mut value) = parse_config_json(&text) else {
             return Self::default();
         };
+        let mut migrated = false;
         // 1.8: power was split into CPU/GPU and hot spot got its own toggle.
         // Old configs do not contain the new keys — carry values over from 1.7.
         if let Some(object) = value.as_object_mut() {
@@ -299,9 +310,40 @@ impl Config {
                     serde_json::Value::Bool(legacy_gpu_temp),
                 );
             }
+
+            // 1.10.6: the ratio-based stutter model was replaced by millisecond
+            // thresholds. Keep the user's master switch and overlay toggles, but
+            // reset the thresholds once and preserve the old config as .bak.
+            let schema = object
+                .get("stutter_schema_version")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0) as u32;
+            if schema < STUTTER_SCHEMA_VERSION {
+                let _ = backup_file(&path);
+                for key in [
+                    "stutter_micro_ratio",
+                    "stutter_freeze_ratio",
+                    "stutter_min_freeze_ms",
+                    "stutter_buffer_secs",
+                    "stutter_micro_ms",
+                    "stutter_freeze_ms",
+                    "stutter_median_extra_ms",
+                    "stutter_manual_hotkey",
+                ] {
+                    object.remove(key);
+                }
+                object.insert(
+                    "stutter_schema_version".to_owned(),
+                    serde_json::Value::from(STUTTER_SCHEMA_VERSION),
+                );
+                migrated = true;
+            }
         }
         let mut cfg: Self = serde_json::from_value(value).unwrap_or_default();
         cfg.normalize();
+        if migrated {
+            cfg.save();
+        }
         cfg
     }
 
@@ -352,7 +394,8 @@ impl Config {
             graph.x = graph.x.clamp(-10000, 10000);
             graph.y = graph.y.clamp(-10000, 10000);
         }
-        self.manual_labels.retain(|key, _| LABEL_KEYS.contains(&key.as_str()));
+        self.manual_labels
+            .retain(|key, _| LABEL_KEYS.contains(&key.as_str()));
         for key in LABEL_KEYS {
             if let Some(value) = self.manual_labels.get_mut(key) {
                 if validate_label(value).is_err() {
@@ -374,12 +417,14 @@ impl Config {
         self.watch_processes
             .dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         self.watch_processes.truncate(32);
-        self.stutter_micro_ratio = self.stutter_micro_ratio.clamp(1.1, 10.0);
-        self.stutter_freeze_ratio = self
-            .stutter_freeze_ratio
-            .clamp(self.stutter_micro_ratio + 0.1, 20.0);
-        self.stutter_min_freeze_ms = self.stutter_min_freeze_ms.clamp(16.0, 1000.0);
-        self.stutter_buffer_secs = self.stutter_buffer_secs.clamp(10, 60);
+        self.stutter_micro_ms = self.stutter_micro_ms.clamp(25.0, 49.9);
+        self.stutter_freeze_ms = self
+            .stutter_freeze_ms
+            .clamp(self.stutter_micro_ms.max(25.0) + 0.1, 1000.0)
+            .max(50.0);
+        self.stutter_median_extra_ms = self.stutter_median_extra_ms.clamp(8.0, 100.0);
+        self.stutter_manual_hotkey = normalize_stutter_hotkey(&self.stutter_manual_hotkey);
+        self.stutter_schema_version = STUTTER_SCHEMA_VERSION;
     }
 
     pub fn manual_mode(&self) -> bool {
@@ -388,8 +433,7 @@ impl Config {
 
     /// Final block color: shared when unified color is on or no custom color is set.
     pub fn color_hex(&self, key: &str) -> String {
-        let global =
-            normalize_hex_color(&self.color).unwrap_or_else(|| DEFAULT_COLOR.to_owned());
+        let global = normalize_hex_color(&self.color).unwrap_or_else(|| DEFAULT_COLOR.to_owned());
         if self.unified_color {
             return global;
         }
@@ -475,10 +519,78 @@ pub struct OverlayVisibility {
 }
 
 pub fn config_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData/Roaming")))?;
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| {
+        std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData/Roaming"))
+    })?;
     Some(base.join("FPSOverlay").join("config.json"))
+}
+
+/// Copy a file to the first free `.bak`, `.bak.1`, ... path. Never destroys data.
+pub fn backup_file(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let base = path.with_extension(format!(
+        "{}.bak",
+        path.extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+    ));
+    let mut target = base.clone();
+    let mut index = 1u32;
+    while target.exists() {
+        target = PathBuf::from(format!("{}.{}", base.display(), index));
+        index += 1;
+        if index > 999 {
+            return None;
+        }
+    }
+    fs::copy(path, &target).ok()?;
+    Some(target)
+}
+
+pub fn normalize_stutter_hotkey(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return default_stutter_manual_hotkey();
+    }
+    let mut parts = trimmed
+        .split('+')
+        .map(|part| part.trim().to_owned())
+        .collect::<Vec<_>>();
+    if parts.len() < 2 {
+        return default_stutter_manual_hotkey();
+    }
+    let key = parts.pop().unwrap_or_default().to_uppercase();
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    for modifier in parts {
+        match modifier.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            _ => return default_stutter_manual_hotkey(),
+        }
+    }
+    let valid_key = (key.len() == 1 && key.chars().all(|ch| ch.is_ascii_alphanumeric()))
+        || (key.starts_with('F')
+            && key[1..]
+                .parse::<u8>()
+                .map(|n| (1..=12).contains(&n))
+                .unwrap_or(false));
+    if !ctrl || !valid_key {
+        return default_stutter_manual_hotkey();
+    }
+    let mut result = String::from("Ctrl+");
+    if alt {
+        result.push_str("Alt+");
+    }
+    if shift {
+        result.push_str("Shift+");
+    }
+    result.push_str(&key);
+    result
 }
 
 pub fn normalize_hex_color(text: &str) -> Option<String> {
@@ -523,4 +635,21 @@ pub fn validate_label(text: &str) -> Result<String, String> {
         return Err(tr!("Invalid characters", "Недопустимые символы").to_owned());
     }
     Ok(trimmed.to_owned())
+}
+
+/// Parses a saved config, ignoring the UTF-8 BOM some Windows editors add.
+fn parse_config_json(text: &str) -> Option<serde_json::Value> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    serde_json::from_str(text).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_with_bom_is_not_reset() {
+        let value = parse_config_json("\u{feff}{\"opacity\": 42}").expect("config should parse");
+        assert_eq!(value["opacity"], 42);
+    }
 }

@@ -35,24 +35,34 @@ pub struct PmEvent {
 #[derive(Clone, Copy, Debug)]
 pub struct FrameContext {
     pub at: Instant,
+    /// Absolute QPC time of the frame start in milliseconds, when PresentMon
+    /// provides `CPUStartQPC`. `0.0` means the value was unavailable.
+    pub qpc_ms: f64,
     pub frame_ms: f32,
+    /// PresentMon's display-interval column when the installed version emits it.
+    pub display_interval_ms: Option<f32>,
     pub cpu_busy_ms: f32,
     pub cpu_wait_ms: f32,
     pub gpu_busy_ms: f32,
     pub gpu_wait_ms: f32,
     pub display_latency_ms: f32,
     pub process_id: u32,
+    /// DXGI swap-chain address. `0` when PresentMon does not report it.
+    pub swapchain: u64,
 }
 
 #[derive(Default)]
 pub struct Metrics {
-    fts: VecDeque<f64>,
+    fts: VecDeque<(u64, f64)>,
     fts_sum: f64,
     low_fts: VecDeque<(u64, f64)>,
     low_sum: f64,
     tail: VecDeque<(u64, f64)>,
     tail_sum: f64,
     last_add: Option<Instant>,
+    /// Set only for the unfiltered fallback, where PresentMon reports every
+    /// application and mixing them would produce a meaningless FPS value.
+    dominant_only: bool,
 }
 
 impl Metrics {
@@ -64,6 +74,11 @@ impl Metrics {
         self.low_sum = 0.0;
         self.tail_sum = 0.0;
         self.last_add = None;
+        self.dominant_only = false;
+    }
+
+    pub fn set_dominant_only(&mut self, value: bool) {
+        self.dominant_only = value;
     }
 
     pub fn add_frame(&mut self, ft_ms: f64, app: u64) {
@@ -71,10 +86,10 @@ impl Metrics {
             return;
         }
         self.last_add = Some(Instant::now());
-        self.fts.push_back(ft_ms);
+        self.fts.push_back((app, ft_ms));
         self.fts_sum += ft_ms;
         while self.fts_sum > 1500.0 && self.fts.len() > 1 {
-            self.fts_sum -= self.fts.pop_front().unwrap_or(0.0);
+            self.fts_sum -= self.fts.pop_front().map(|(_, ft)| ft).unwrap_or(0.0);
         }
 
         self.low_fts.push_back((app, ft_ms));
@@ -97,7 +112,27 @@ impl Metrics {
         if self.fts.is_empty() || last_add.elapsed() > Duration::from_secs(2) {
             return (0.0, 0.0, 0.0, 0.0);
         }
-        let avg_ft = self.fts_sum / self.fts.len() as f64;
+        // The unfiltered fallback sees several applications at once. Average
+        // only the application with the most frames instead of mixing DWM,
+        // browsers and the game into one meaningless number.
+        let best = if self.dominant_only {
+            dominant_app(self.fts.iter())
+        } else {
+            None
+        };
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for (app, ft) in &self.fts {
+            if best.map(|best| *app == best).unwrap_or(true) {
+                sum += *ft;
+                count += 1;
+            }
+        }
+        let avg_ft = if count > 0 {
+            sum / count as f64
+        } else {
+            self.fts_sum / self.fts.len() as f64
+        };
         let fps = if avg_ft > 0.0 { 1000.0 / avg_ft } else { 0.0 };
         let mut low1 = 0.0;
         let mut low01 = 0.0;
@@ -168,15 +203,52 @@ impl PresentMonRunner {
         status_tx: Sender<PmEvent>,
         frames: Option<Sender<FrameContext>>,
     ) -> Result<Self, String> {
+        Self::start_inner(
+            exe,
+            process.clone(),
+            process,
+            metrics,
+            status_tx,
+            frames,
+        )
+    }
+
+    /// Captures every presenting application. Used as a fallback when
+    /// PresentMon's `--process_name` filter receives no frames even though the
+    /// target is running. When `process_filter` is set, the reader applies it
+    /// client-side; the caller can request dominant-application metrics with
+    /// `Metrics::set_dominant_only`.
+    pub fn start_all(
+        exe: PathBuf,
+        process_filter: Option<String>,
+        metrics: Arc<Mutex<Metrics>>,
+        status_tx: Sender<PmEvent>,
+        frames: Option<Sender<FrameContext>>,
+    ) -> Result<Self, String> {
+        Self::start_inner(exe, None, process_filter, metrics, status_tx, frames)
+    }
+
+    fn start_inner(
+        exe: PathBuf,
+        process_name_arg: Option<String>,
+        process_filter: Option<String>,
+        metrics: Arc<Mutex<Metrics>>,
+        status_tx: Sender<PmEvent>,
+        frames: Option<Sender<FrameContext>>,
+    ) -> Result<Self, String> {
         let mut command = Command::new(&exe);
         command.arg("--output_stdout");
-        if let Some(name) = &process {
+        if let Some(name) = &process_name_arg {
             command.arg("--process_name").arg(name);
         }
         command
             .arg("--no_console_stats")
-            .arg("--stop_existing_session")
-            .arg("--terminate_on_proc_exit")
+            .arg("--stop_existing_session");
+        if process_name_arg.is_some() {
+            command.arg("--terminate_on_proc_exit");
+        }
+        command
+            .arg("--qpc_time_ms")
             .arg("--v2_metrics")
             .arg("--no_track_input")
             .arg("--session_name")
@@ -196,18 +268,29 @@ impl PresentMonRunner {
             guard
                 .as_mut()
                 .and_then(|c| c.stdout.take())
-                .ok_or_else(|| tr!("Failed to open the PresentMon stream", "Не удалось открыть поток PresentMon").to_owned())?
+                .ok_or_else(|| {
+                    tr!(
+                        "Failed to open the PresentMon stream",
+                        "Не удалось открыть поток PresentMon"
+                    )
+                    .to_owned()
+                })?
         };
 
         let thread_child = Arc::clone(&child);
         let thread_stop = Arc::clone(&stop);
-        let process_for_thread = process.clone();
+        let process_for_thread = process_filter.clone();
         let tx = status_tx.clone();
 
-        let target_text = process.clone().unwrap_or_else(|| tr!("all windows", "все окна").to_owned());
+        let target_text = process_filter
+            .clone()
+            .unwrap_or_else(|| tr!("all windows", "все окна").to_owned());
         let _ = tx.send(PmEvent {
             kind: StatusKind::Starting,
-            text: tr_fmt!("Waiting for frames: {target_text}", "Ожидание кадров: {target_text}"),
+            text: tr_fmt!(
+                "Waiting for frames: {target_text}",
+                "Ожидание кадров: {target_text}"
+            ),
         });
 
         thread::Builder::new()
@@ -240,6 +323,20 @@ impl PresentMonRunner {
             cleanup_session();
         });
     }
+
+    /// Stops PresentMon and removes the ETW session before returning. Used
+    /// when a replacement capture starts immediately, so the asynchronous
+    /// cleanup cannot stop the new session.
+    pub fn stop_blocking(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        cleanup_session();
+    }
 }
 
 fn read_presentmon(
@@ -267,6 +364,19 @@ fn read_presentmon(
     let mut idx_gpu_wait: Option<usize> = None;
     let mut idx_display: Option<usize> = None;
     let mut idx_pid: Option<usize> = None;
+    let mut idx_qpc: Option<usize> = None;
+    let mut idx_qpc_ticks: Option<usize> = None;
+    let mut idx_qpc_seconds: Option<usize> = None;
+    let mut idx_swapchain: Option<usize> = None;
+    let mut idx_display_change: Option<usize> = None;
+    let mut qpc_freq = 0i64;
+    unsafe {
+        windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut qpc_freq);
+    }
+    if qpc_freq <= 0 {
+        qpc_freq = 10_000_000;
+    }
+    let mut qpc_origin: Option<(f64, Instant)> = None;
 
     for record in csv.records() {
         if stop.load(Ordering::SeqCst) {
@@ -292,15 +402,31 @@ fn read_presentmon(
             idx_gpu_wait = cells.iter().position(|c| c == "GPUWait");
             idx_display = cells.iter().position(|c| c == "DisplayLatency");
             idx_pid = cells.iter().position(|c| c == "ProcessID");
+            idx_qpc = cells
+                .iter()
+                .position(|c| c == "CPUStartQPCTimeInMs" || c == "CPUStartQPCTime");
+            idx_qpc_ticks = cells.iter().position(|c| c == "CPUStartQPC");
+            idx_qpc_seconds = cells.iter().position(|c| c == "CPUStartTime");
+            idx_swapchain = cells.iter().position(|c| c == "SwapChainAddress");
+            idx_display_change = cells
+                .iter()
+                .position(|c| c == "MsBetweenDisplayChange")
+                .or_else(|| cells.iter().position(|c| c == "DisplayedTime"));
             header = Some(cells);
             if idx_ft.is_none() {
                 let _ = tx.send(PmEvent {
                     kind: StatusKind::Error,
-                    text: tr!("PresentMon returned an unexpected CSV format", "PresentMon вернул неожиданный формат CSV").to_owned(),
+                    text: tr!(
+                        "PresentMon returned an unexpected CSV format",
+                        "PresentMon вернул неожиданный формат CSV"
+                    )
+                    .to_owned(),
                 });
                 break;
             }
-            let target_text = process.clone().unwrap_or_else(|| tr!("all windows", "все окна").to_owned());
+            let target_text = process
+                .clone()
+                .unwrap_or_else(|| tr!("all windows", "все окна").to_owned());
             let _ = tx.send(PmEvent {
                 kind: StatusKind::Capturing,
                 text: tr_fmt!("Capture: {target_text}", "Захват: {target_text}"),
@@ -326,7 +452,19 @@ fn read_presentmon(
                 }
             }
         }
-        if let Ok(ft) = row[ft_idx].parse::<f64>() {
+        let frame_ft = row
+            .get(ft_idx)
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0 && *value <= 10_000.0);
+        let display_ft = idx_display_change
+            .and_then(|index| row.get(index))
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0 && *value <= 10_000.0);
+        // Some titles report zero/NA FrameTime while still providing a valid
+        // displayed interval. Using it as a fallback keeps the FPS readout
+        // alive instead of showing 0 FPS forever.
+        let ft = frame_ft.or(display_ft);
+        if let Some(ft) = ft {
             let key = idx_app
                 .and_then(|app_idx| row.get(app_idx))
                 .map(|name| app_key(name))
@@ -335,15 +473,48 @@ fn read_presentmon(
                 metrics.add_frame(ft, key);
             }
             if let Some(tx) = &frames {
+                let qpc_ms = if idx_qpc.is_some() {
+                    cell_f64(&row, idx_qpc)
+                } else if idx_qpc_ticks.is_some() {
+                    // CPUStartQPC is in QPC ticks; the InMs column is already
+                    // milliseconds.
+                    cell_f64(&row, idx_qpc_ticks) * 1000.0 / qpc_freq as f64
+                } else if let Some(index) = idx_qpc_seconds {
+                    row.get(index)
+                        .and_then(|value| value.trim().parse::<f64>().ok())
+                        .unwrap_or(0.0)
+                        * 1000.0
+                } else {
+                    0.0
+                };
+                let at = if qpc_ms > 0.0 {
+                    match qpc_origin {
+                        Some((origin_qpc, origin_at))
+                            if qpc_ms >= origin_qpc && qpc_ms - origin_qpc <= 86_400_000.0 =>
+                        {
+                            origin_at + Duration::from_secs_f64((qpc_ms - origin_qpc) / 1000.0)
+                        }
+                        _ => {
+                            let now = Instant::now();
+                            qpc_origin = Some((qpc_ms, now));
+                            now
+                        }
+                    }
+                } else {
+                    Instant::now()
+                };
                 let frame = FrameContext {
-                    at: Instant::now(),
+                    at,
+                    qpc_ms,
                     frame_ms: ft as f32,
+                    display_interval_ms: display_ft.map(|value| value as f32),
                     cpu_busy_ms: cell_f32(&row, idx_cpu_busy),
                     cpu_wait_ms: cell_f32(&row, idx_cpu_wait),
                     gpu_busy_ms: cell_f32(&row, idx_gpu_busy),
                     gpu_wait_ms: cell_f32(&row, idx_gpu_wait),
                     display_latency_ms: cell_f32(&row, idx_display),
                     process_id: cell_f32(&row, idx_pid).max(0.0) as u32,
+                    swapchain: cell_f64(&row, idx_swapchain).max(0.0) as u64,
                 };
                 let _ = tx.send(frame);
             }
@@ -351,7 +522,10 @@ fn read_presentmon(
     }
 
     #[cfg(debug_assertions)]
-    eprintln!("[dbg] pm reader loop ended, stop={}", stop.load(Ordering::SeqCst));
+    eprintln!(
+        "[dbg] pm reader loop ended, stop={}",
+        stop.load(Ordering::SeqCst)
+    );
     if stop.load(Ordering::SeqCst) {
         return;
     }
@@ -382,7 +556,11 @@ fn read_presentmon(
     } else {
         let _ = tx.send(PmEvent {
             kind: StatusKind::Stopped,
-            text: tr!("PresentMon exited (game closed?)", "PresentMon завершился (игра закрыта?)").to_owned(),
+            text: tr!(
+                "PresentMon exited (game closed?)",
+                "PresentMon завершился (игра закрыта?)"
+            )
+            .to_owned(),
         });
     }
     cleanup_session();
@@ -392,6 +570,14 @@ fn cell_f32(row: &[String], index: Option<usize>) -> f32 {
     index
         .and_then(|index| row.get(index))
         .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0)
+}
+
+fn cell_f64(row: &[String], index: Option<usize>) -> f64 {
+    index
+        .and_then(|index| row.get(index))
+        .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|value| value.is_finite())
         .unwrap_or(0.0)
 }
@@ -423,12 +609,47 @@ fn cleanup_session() {
         .status();
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dominant_app_drives_fps() {
+        let mut metrics = Metrics::default();
+        metrics.set_dominant_only(true);
+        for _ in 0..60 {
+            metrics.add_frame(16.666, 7);
+        }
+        for _ in 0..10 {
+            metrics.add_frame(100.0, 9);
+        }
+        let (fps, avg_ft, _, _) = metrics.snapshot();
+        assert!((fps - 60.0).abs() < 3.0, "fps={fps}");
+        assert!((avg_ft - 16.666).abs() < 1.0, "avg={avg_ft}");
+    }
+
+    #[test]
+    fn normal_mode_averages_all_applications() {
+        let mut metrics = Metrics::default();
+        for _ in 0..6 {
+            metrics.add_frame(16.666, 7);
+        }
+        metrics.add_frame(100.0, 9);
+        let (fps, avg_ft, _, _) = metrics.snapshot();
+        assert!((fps - 35.0).abs() < 1.0, "fps={fps}");
+        assert!((avg_ft - 28.57).abs() < 1.0, "avg={avg_ft}");
+    }
+}
+
 pub fn find_presentmon() -> Option<PathBuf> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()));
     if let Some(dir) = &exe_dir {
-        for candidate in [dir.join("PresentMon.exe"), dir.join("bin").join("PresentMon.exe")] {
+        for candidate in [
+            dir.join("PresentMon.exe"),
+            dir.join("bin").join("PresentMon.exe"),
+        ] {
             if candidate.is_file() {
                 return Some(candidate);
             }

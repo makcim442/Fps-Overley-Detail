@@ -9,11 +9,12 @@ use std::thread;
 use std::time::Instant;
 
 use windows_sys::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-    PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
+    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
+    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
 use windows_sys::Win32::System::SystemInformation::{
-    GetLogicalProcessorInformationEx, RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    GetLogicalProcessorInformationEx, RelationProcessorCore,
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -145,9 +146,10 @@ fn find_sensor_exe() -> Option<PathBuf> {
         tag ^= *byte as u64;
         tag = tag.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let temp = std::env::temp_dir().join("FOD").join("Sensors").join(format!(
-        "FOD.Sensors-{tag:016x}.exe"
-    ));
+    let temp = std::env::temp_dir()
+        .join("FOD")
+        .join("Sensors")
+        .join(format!("FOD.Sensors-{tag:016x}.exe"));
     if temp.is_file() {
         return Some(temp);
     }
@@ -187,13 +189,21 @@ impl CpuFrequencyMonitor {
             let perf_path: Vec<u16> = "\\Processor Information(*)\\% Processor Performance\0"
                 .encode_utf16()
                 .collect();
-            if PdhAddEnglishCounterW(monitor.query, freq_path.as_ptr(), 0, &mut monitor.freq_counter)
-                != 0
+            if PdhAddEnglishCounterW(
+                monitor.query,
+                freq_path.as_ptr(),
+                0,
+                &mut monitor.freq_counter,
+            ) != 0
             {
                 return monitor;
             }
-            if PdhAddEnglishCounterW(monitor.query, perf_path.as_ptr(), 0, &mut monitor.perf_counter)
-                != 0
+            if PdhAddEnglishCounterW(
+                monitor.query,
+                perf_path.as_ptr(),
+                0,
+                &mut monitor.perf_counter,
+            ) != 0
             {
                 return monitor;
             }
@@ -238,42 +248,42 @@ impl CpuFrequencyMonitor {
 
 unsafe fn counter_values(counter: PDH_HCOUNTER) -> Vec<(String, f32)> {
     unsafe {
-    let mut size = 0u32;
-    let mut count = 0u32;
-    let _ = PdhGetFormattedCounterArrayW(
-        counter,
-        PDH_FMT_DOUBLE,
-        &mut size,
-        &mut count,
-        null_mut(),
-    );
-    if size == 0 || count == 0 {
-        return Vec::new();
-    }
-    let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
-    let rc = PdhGetFormattedCounterArrayW(
-        counter,
-        PDH_FMT_DOUBLE,
-        &mut size,
-        &mut count,
-        buffer.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W,
-    );
-    if rc != 0 {
-        return Vec::new();
-    }
-    let items = std::slice::from_raw_parts(
-        buffer.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
-        count as usize,
-    );
-    items
-        .iter()
-        .map(|item| {
-            (
-                pwstr(item.szName),
-                item.FmtValue.Anonymous.doubleValue as f32,
-            )
-        })
-        .collect()
+        let mut size = 0u32;
+        let mut count = 0u32;
+        let _ = PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut size,
+            &mut count,
+            null_mut(),
+        );
+        if size == 0 || count == 0 {
+            return Vec::new();
+        }
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let rc = PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut size,
+            &mut count,
+            buffer.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W,
+        );
+        if rc != 0 {
+            return Vec::new();
+        }
+        let items = std::slice::from_raw_parts(
+            buffer.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
+            count as usize,
+        );
+        items
+            .iter()
+            .map(|item| {
+                (
+                    pwstr(item.szName),
+                    item.FmtValue.Anonymous.doubleValue as f32,
+                )
+            })
+            .collect()
     }
 }
 
@@ -352,7 +362,8 @@ pub fn physical_core_groups() -> Vec<Vec<usize>> {
         let mut offset = 0usize;
         let total = length as usize;
         while offset + 8 <= total {
-            let info = (ptr as *const u8).add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX;
+            let info =
+                (ptr as *const u8).add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX;
             let size = (*info).Size as usize;
             if size < 8 || offset + size > total {
                 break;

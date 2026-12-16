@@ -9,13 +9,13 @@ use std::ptr::null;
 use sysinfo::System;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY,
-    DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, EnumDisplayDevicesW, GetDC, GetDIBits, GetObjectW, GetWindowRgn,
-    ReleaseDC, SetWindowRgn, BITMAP, BITMAPINFO, BI_RGB, DIB_RGB_COLORS, DISPLAY_DEVICEW,
-    RGN_ERROR,
+    BI_RGB, BITMAP, BITMAPINFO, CreateRectRgn, DIB_RGB_COLORS, DISPLAY_DEVICEW, DeleteObject,
+    EnumDisplayDevicesW, GetDC, GetDIBits, GetObjectW, GetWindowRgn, RGN_ERROR, ReleaseDC,
+    SetWindowRgn,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -26,17 +26,18 @@ use windows_sys::Win32::System::Ioctl::{
     STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
 };
 use windows_sys::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-    PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
+    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
+    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Shell::{ExtractIconExW, IsUserAnAdmin, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumWindows, GetIconInfo, GetWindowLongW, GetWindowThreadProcessId,
-    IsWindowVisible, ICONINFO, GWL_EXSTYLE, SW_SHOWNORMAL, WS_EX_TOPMOST,
+    DestroyIcon, EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetIconInfo, GetWindowLongW,
+    GetWindowThreadProcessId, HWND_TOPMOST, ICONINFO, IsWindowVisible, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
 };
-use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
+use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 
 fn unknown() -> &'static str {
     tr!("Unknown", "Неизвестно")
@@ -103,7 +104,10 @@ fn ram_speed_mhz() -> u32 {
         .output();
     if let Ok(output) = output {
         if output.status.success() {
-            if let Ok(value) = String::from_utf8_lossy(&output.stdout).trim().parse::<u32>() {
+            if let Ok(value) = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<u32>()
+            {
                 return value;
             }
         }
@@ -278,7 +282,10 @@ pub fn collect_summary() -> SystemSummary {
     let logical = system.cpus().len();
     let physical = System::physical_core_count().unwrap_or(0);
     let cpu_extra = if physical > 0 && logical > 0 {
-        tr_fmt!("{physical} cores / {logical} threads", "{physical} ядер / {logical} потоков")
+        tr_fmt!(
+            "{physical} cores / {logical} threads",
+            "{physical} ядер / {logical} потоков"
+        )
     } else {
         String::new()
     };
@@ -301,15 +308,16 @@ pub fn collect_summary() -> SystemSummary {
     let total_bytes = system.total_memory();
     let ram = if total_bytes > 0 {
         tr_fmt!(
-            "{} GB", "{} ГБ",
+            "{} GB",
+            "{} ГБ",
             (total_bytes as f64 / 1024.0 / 1024.0 / 1024.0).round() as u64
         )
     } else {
         unknown().to_owned()
     };
 
-    let board_man =
-        reg_string(r"HARDWARE\DESCRIPTION\System\BIOS", "BaseBoardManufacturer").unwrap_or_default();
+    let board_man = reg_string(r"HARDWARE\DESCRIPTION\System\BIOS", "BaseBoardManufacturer")
+        .unwrap_or_default();
     let board_prod =
         reg_string(r"HARDWARE\DESCRIPTION\System\BIOS", "BaseBoardProduct").unwrap_or_default();
     let board = format!("{} {}", board_man.trim(), board_prod.trim())
@@ -580,6 +588,54 @@ pub fn strip_overlay_window_frames() {
                     }
                 }
             }
+        }
+        1
+    }
+    unsafe {
+        EnumWindows(Some(callback), GetCurrentProcessId() as LPARAM);
+    }
+}
+
+/// PID of the process owning the foreground window.
+pub fn foreground_process_id() -> Option<u32> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    (pid != 0).then_some(pid)
+}
+
+/// Keeps the overlay above games without touching DWM frame attributes.
+/// Re-applying `DWMWA_NCRENDERING_POLICY` makes Windows repaint the window
+/// border, which briefly shows a white outline over the game.
+pub fn raise_overlay_window() {
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let pid = lparam as u32;
+        let mut window_pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut window_pid);
+        }
+        if window_pid != pid || unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if ex_style & WS_EX_TOPMOST == 0 {
+            return 1;
+        }
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
         }
         1
     }
@@ -1126,7 +1182,8 @@ fn icon_to_bitmap(icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON) -> O
         let width = bitmap.bmWidth as u32;
         let height = bitmap.bmHeight as u32;
         let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader.biSize = size_of::<windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biSize =
+            size_of::<windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = width as i32;
         bmi.bmiHeader.biHeight = -(height as i32);
         bmi.bmiHeader.biPlanes = 1;

@@ -7,6 +7,8 @@ mod hotkeys;
 mod presentmon;
 mod sensors;
 mod stutter;
+mod stutter_analysis;
+mod stutter_etw;
 mod sysinfo_win;
 mod theme;
 mod vram;
@@ -15,8 +17,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,25 +32,25 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sysinfo::{ProcessesToUpdate, System};
 
 use config::{
-    default_label, hex_to_rgb, label_hints, validate_label, Config, GraphWindowConfig,
-    OverlayVisibility, LABEL_KEYS,
+    Config, GraphWindowConfig, LABEL_KEYS, OverlayVisibility, default_label, hex_to_rgb,
+    label_hints, validate_label,
 };
 use hotkeys::{HotkeyAction, Hotkeys};
-use presentmon::{find_presentmon, Metrics, PmEvent, PresentMonRunner, StatusKind};
+use presentmon::{Metrics, PmEvent, PresentMonRunner, StatusKind, find_presentmon};
 use sensors::{CpuFrequencyMonitor, SensorReader, SensorSnapshot};
 use stutter::{
-    cause_color, cause_label, check_status_label, confidence_label, kind_label, kind_short_label,
-    short_cause_label, Cause, CheckRule, CheckStatus, Confidence, EventKind, EventSummary,
-    StutterEngine, StutterEvent, StutterSettings, StutterSummary,
+    Cause, CheckRule, CheckStatus, EventKind, EventSummary, StutterEngine, StutterEvent,
+    StutterSettings, StutterSummary, cause_label, certainty_label, check_rule_label,
+    check_status_label, kind_label, kind_short_label, short_cause_label,
 };
 use sysinfo_win::{
-    collect_hardware_inventory, collect_summary, is_admin, relaunch_elevated, GpuMonitor,
-    HardwareInventory, SystemSummary,
+    GpuMonitor, HardwareInventory, SystemSummary, collect_hardware_inventory, collect_summary,
+    is_admin, relaunch_elevated,
 };
-use theme::{AMBER, BG, BORDER, CARD, CARD2, CARD3, FAINT, GREEN, MUTED, RED, TEXT};
+use theme::{AMBER, BG, BORDER, CARD, CARD2, FAINT, GREEN, MUTED, RED, TEXT};
 
 const APP_NAME: &str = "Fps Overlay Deteil";
-const VERSION: &str = "1.10.5";
+const VERSION: &str = "1.10.6";
 const OVERLAY_VIEWPORT: &str = "fps_overlay_window";
 const HISTORY_SHORT: usize = 240;
 const HISTORY_LONG: usize = 3600;
@@ -144,7 +146,7 @@ fn load_icon() -> Option<egui::IconData> {
 }
 
 fn show_error_message(title: &str, text: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -189,13 +191,31 @@ impl Page {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::Overview => tr!("Real-time performance and sensors", "Производительность и датчики в реальном времени"),
+            Self::Overview => tr!(
+                "Real-time performance and sensors",
+                "Производительность и датчики в реальном времени"
+            ),
             Self::Win => tr!("Complete system inventory", "Полный состав компьютера"),
-            Self::Capture => tr!("Target, mode and ETW control", "Цель, режим и управление ETW"),
-            Self::Vram => tr!("Dedicated memory by process · like Task Manager", "Выделенная память по процессам · Dedicated Usage, как в диспетчере задач"),
-            Self::Overlay => tr!("Appearance, blocks and colors", "Внешний вид, блоки и цвета"),
-            Self::Graphs => tr!("Load and temperature history", "История загрузки и температур"),
-            Self::Stutter => tr!("Live freeze detection and probable causes", "Обнаружение фризов и вероятные причины"),
+            Self::Capture => tr!(
+                "Target, mode and ETW control",
+                "Цель, режим и управление ETW"
+            ),
+            Self::Vram => tr!(
+                "Dedicated memory by process · like Task Manager",
+                "Выделенная память по процессам · Dedicated Usage, как в диспетчере задач"
+            ),
+            Self::Overlay => tr!(
+                "Appearance, blocks and colors",
+                "Внешний вид, блоки и цвета"
+            ),
+            Self::Graphs => tr!(
+                "Load and temperature history",
+                "История загрузки и температур"
+            ),
+            Self::Stutter => tr!(
+                "Live freeze detection and probable causes",
+                "Обнаружение фризов и вероятные причины"
+            ),
         }
     }
 
@@ -301,6 +321,7 @@ impl GraphRange {
 enum DialogAction {
     KillProcess { pid: u32, name: String },
     BlockProcess { exe: String, name: String },
+    ClearStutterEvents,
 }
 
 struct Dialog {
@@ -384,7 +405,6 @@ impl OverlayLine {
         });
         self
     }
-
 }
 
 struct OverlayLineLayout {
@@ -486,6 +506,9 @@ struct FpsOverlayApp {
     tokens_open: bool,
     graph_range: GraphRange,
     capture_started_at: Option<Instant>,
+    capture_no_frames_since: Option<Instant>,
+    capture_fallback_used: u8,
+    last_capture_check: Instant,
     session_log: VecDeque<(Instant, String)>,
 
     fps_history: VecDeque<f32>,
@@ -587,7 +610,7 @@ impl FpsOverlayApp {
         let gpu = GpuMonitor::new();
         let sensors = SensorReader::start();
         let cpu_freq = CpuFrequencyMonitor::new();
-        let (hotkeys, hotkey_error) = match Hotkeys::new() {
+        let (hotkeys, hotkey_error) = match Hotkeys::new(&cfg.stutter_manual_hotkey) {
             Ok(hotkeys) => {
                 let error = hotkeys.error.clone();
                 (Some(hotkeys), error)
@@ -614,12 +637,11 @@ impl FpsOverlayApp {
         let stutter = StutterEngine::start(
             StutterSettings {
                 enabled: cfg.stutter_enabled,
-                micro_ratio: cfg.stutter_micro_ratio,
-                freeze_ratio: cfg.stutter_freeze_ratio,
-                buffer_secs: cfg.stutter_buffer_secs,
+                micro_ms: cfg.stutter_micro_ms,
+                freeze_ms: cfg.stutter_freeze_ms,
+                median_extra_ms: cfg.stutter_median_extra_ms,
                 overlay_line: cfg.stutter_overlay_line,
                 sound: cfg.stutter_sound,
-                min_freeze_ms: cfg.stutter_min_freeze_ms,
             },
             sensors.shared(),
             Arc::clone(&stutter_cpu),
@@ -691,6 +713,9 @@ impl FpsOverlayApp {
             tokens_open: false,
             graph_range: initial_graph_range,
             capture_started_at: None,
+            capture_no_frames_since: None,
+            capture_fallback_used: 0,
+            last_capture_check: Instant::now() - Duration::from_secs(10),
             session_log: VecDeque::new(),
             fps_history: VecDeque::new(),
             frame_history: VecDeque::new(),
@@ -757,15 +782,25 @@ impl FpsOverlayApp {
         #[cfg(debug_assertions)]
         if std::env::var("FOD_DEMO_NOTICE").is_ok() {
             app.watch_notice = Some((
-                tr!("game.exe killed (1.2 GB VRAM)", "game.exe убит (1.2 ГБ видеопамяти)").to_owned(),
+                tr!(
+                    "game.exe killed (1.2 GB VRAM)",
+                    "game.exe убит (1.2 ГБ видеопамяти)"
+                )
+                .to_owned(),
                 Instant::now(),
             ));
         }
         app.refresh_processes();
         app.sync_watchdog();
         app.refresh_ifeo_blocks();
-        app.log_event(tr_fmt!("Interface {VERSION} started", "Интерфейс {VERSION} запущен"));
-        app.log_event(tr!("FOD.Sensors connected", "Датчики FOD.Sensors подключены"));
+        app.log_event(tr_fmt!(
+            "Interface {VERSION} started",
+            "Интерфейс {VERSION} запущен"
+        ));
+        app.log_event(tr!(
+            "FOD.Sensors connected",
+            "Датчики FOD.Sensors подключены"
+        ));
         app
     }
 
@@ -869,12 +904,9 @@ impl FpsOverlayApp {
                             ui.spinner();
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new(tr!(
-                                    "Applying language…",
-                                    "Применение языка…"
-                                ))
-                                .size(10.5)
-                                .color(TEXT),
+                                RichText::new(tr!("Applying language…", "Применение языка…"))
+                                    .size(10.5)
+                                    .color(TEXT),
                             );
                         });
                     });
@@ -903,7 +935,8 @@ impl FpsOverlayApp {
         }
         let mut names: Vec<String> = names.into_iter().collect();
         names.sort_by_key(|name| name.to_lowercase());
-        self.process_icons.retain(|name, _| paths.contains_key(name));
+        self.process_icons
+            .retain(|name, _| paths.contains_key(name));
         self.processes = names;
         self.process_paths = paths;
     }
@@ -1044,7 +1077,13 @@ impl FpsOverlayApp {
         if spawned.is_err() {
             if let Ok(mut state) = self.vram_shared.lock() {
                 state.loading = false;
-                state.error = Some(tr!("failed to start background thread", "не удалось запустить фоновый поток").to_owned());
+                state.error = Some(
+                    tr!(
+                        "failed to start background thread",
+                        "не удалось запустить фоновый поток"
+                    )
+                    .to_owned(),
+                );
             }
         }
     }
@@ -1072,7 +1111,10 @@ impl FpsOverlayApp {
         match action {
             DialogAction::KillProcess { pid, name } => match vram::kill_process(pid) {
                 Ok(()) => {
-                    self.log_event(tr_fmt!("Process {name} killed · PID {pid}", "Процесс {name} убит · PID {pid}"));
+                    self.log_event(tr_fmt!(
+                        "Process {name} killed · PID {pid}",
+                        "Процесс {name} убит · PID {pid}"
+                    ));
                     self.remove_vram_process(pid);
                     self.vram_refresh_due = Some(Instant::now() + Duration::from_millis(600));
                 }
@@ -1086,29 +1128,49 @@ impl FpsOverlayApp {
             },
             DialogAction::BlockProcess { exe, name } => match vram::block_process(&exe) {
                 Ok(()) => {
-                    self.log_event(tr_fmt!("Startup of {name} blocked via IFEO", "Запуск {name} заблокирован через IFEO"));
+                    self.log_event(tr_fmt!(
+                        "Startup of {name} blocked via IFEO",
+                        "Запуск {name} заблокирован через IFEO"
+                    ));
                     self.refresh_ifeo_blocks();
                 }
                 Err(err) => {
                     self.dialog = Some(Dialog {
-                        title: tr!("Failed to block process startup", "Не удалось заблокировать запуск").to_owned(),
+                        title: tr!(
+                            "Failed to block process startup",
+                            "Не удалось заблокировать запуск"
+                        )
+                        .to_owned(),
                         text: format!("{name}:\n{err}"),
                         action: None,
                     });
                 }
             },
+            DialogAction::ClearStutterEvents => {
+                self.stutter.clear_events();
+                self.stutter_selected = None;
+                self.stutter_show_saved = false;
+                self.log_event(tr!("Stutter events cleared", "События фризов очищены"));
+            }
         }
     }
 
     fn unblock_vram_process(&mut self, name: &str) {
         match vram::unblock_process(name) {
             Ok(()) => {
-                self.log_event(tr_fmt!("Startup of {name} allowed", "Запуск {name} разрешён"));
+                self.log_event(tr_fmt!(
+                    "Startup of {name} allowed",
+                    "Запуск {name} разрешён"
+                ));
                 self.refresh_ifeo_blocks();
             }
             Err(err) => {
                 self.dialog = Some(Dialog {
-                    title: tr!("Failed to allow process startup", "Не удалось разрешить запуск").to_owned(),
+                    title: tr!(
+                        "Failed to allow process startup",
+                        "Не удалось разрешить запуск"
+                    )
+                    .to_owned(),
                     text: format!("{name}:\n{err}"),
                     action: None,
                 });
@@ -1149,11 +1211,7 @@ impl FpsOverlayApp {
                         .map(|process| (process.name.clone(), process.mb)),
                 )
             }
-            None if demo => (
-                4_608,
-                8_192,
-                Some(("game.exe".to_owned(), 1_843)),
-            ),
+            None if demo => (4_608, 8_192, Some(("game.exe".to_owned(), 1_843))),
             None => (
                 self.sensor_state
                     .gpu_vram_used_mb
@@ -1188,8 +1246,7 @@ impl FpsOverlayApp {
         } else {
             0.0
         };
-        let watch = if self.cfg.watch_processes.is_empty()
-            && self.stutter_overlay_text().is_none()
+        let watch = if self.cfg.watch_processes.is_empty() && self.stutter_overlay_text().is_none()
         {
             0.0
         } else {
@@ -1230,7 +1287,11 @@ impl FpsOverlayApp {
             if name.is_empty() {
                 self.dialog = Some(Dialog {
                     title: tr!("No target selected", "Цель не выбрана").to_owned(),
-                    text: tr!("Choose a game process from the list or type a name manually.", "Выберите процесс игры из списка или введите имя вручную.").to_owned(),
+                    text: tr!(
+                        "Choose a game process from the list or type a name manually.",
+                        "Выберите процесс игры из списка или введите имя вручную."
+                    )
+                    .to_owned(),
                     action: None,
                 });
                 return;
@@ -1281,7 +1342,10 @@ impl FpsOverlayApp {
                 self.overlay_enabled = true;
                 self.overlay_size_sent = None;
                 self.capture_started_at = Some(Instant::now());
-                self.stutter.set_capture_active(true, process.clone());
+                self.capture_no_frames_since = Some(Instant::now());
+                self.capture_fallback_used = 0;
+                self.last_capture_check = Instant::now();
+                self.stutter.set_capture_active(true, process.clone(), 0);
                 self.fps = 0.0;
                 self.frame_ms = 0.0;
                 self.low1 = 0.0;
@@ -1293,17 +1357,29 @@ impl FpsOverlayApp {
                 let target_text = process
                     .clone()
                     .unwrap_or_else(|| tr!("all windows", "все окна").to_owned());
-                self.set_status(StatusKind::Starting, tr_fmt!("Starting ETW: {target_text}", "Запуск ETW: {target_text}"));
-                self.log_event(tr_fmt!("ETW session created · {target_text}", "ETW-сессия создана · {target_text}"));
+                self.set_status(
+                    StatusKind::Starting,
+                    tr_fmt!("Starting ETW: {target_text}", "Запуск ETW: {target_text}"),
+                );
+                self.log_event(tr_fmt!(
+                    "ETW session created · {target_text}",
+                    "ETW-сессия создана · {target_text}"
+                ));
             }
             Err(err) => {
                 self.set_status(
                     StatusKind::Error,
-                    tr_fmt!("Failed to start PresentMon: {err}", "Не удалось запустить PresentMon: {err}"),
+                    tr_fmt!(
+                        "Failed to start PresentMon: {err}",
+                        "Не удалось запустить PresentMon: {err}"
+                    ),
                 );
                 self.dialog = Some(Dialog {
                     title: tr!("PresentMon error", "Ошибка PresentMon").to_owned(),
-                    text: tr_fmt!("Failed to start PresentMon:\n{err}", "Не удалось запустить PresentMon:\n{err}"),
+                    text: tr_fmt!(
+                        "Failed to start PresentMon:\n{err}",
+                        "Не удалось запустить PresentMon:\n{err}"
+                    ),
                     action: None,
                 });
             }
@@ -1316,10 +1392,120 @@ impl FpsOverlayApp {
         }
         self.events = None;
         self.capture_active = false;
-        self.stutter.set_capture_active(false, None);
+        self.stutter.set_capture_active(false, None, 0);
         self.capture_started_at = None;
+        self.capture_no_frames_since = None;
+        self.capture_fallback_used = 0;
         self.set_status(StatusKind::Stopped, tr!("Stopped", "Остановлено"));
         self.log_event(tr!("Capture stopped", "Захват остановлен"));
+    }
+
+    /// Returns `(target is running, target owns the foreground window)`.
+    fn capture_target_state(&self) -> (bool, bool) {
+        let target = self.target.trim();
+        if target.is_empty() {
+            return (false, false);
+        }
+        let Ok(mut system) = System::new() else {
+            return (false, false);
+        };
+        system.refresh_processes(ProcessesToUpdate::All, true);
+        let foreground_pid = sysinfo_win::foreground_process_id();
+        let mut running = false;
+        let mut foreground = false;
+        for process in system.processes().values() {
+            if process
+                .name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(target)
+            {
+                running = true;
+                if Some(process.pid().as_u32()) == foreground_pid {
+                    foreground = true;
+                }
+            }
+        }
+        (running, foreground)
+    }
+
+    /// Restarts PresentMon without its `--process_name` filter. The first
+    /// attempt still filters the CSV by the selected application; the second
+    /// one trusts the dominant presenting application when the configured
+    /// process name does not match PresentMon's Application column.
+    fn start_capture_fallback(&mut self, filter_target: bool) {
+        let Some(pm) = find_presentmon() else {
+            return;
+        };
+        if let Some(runner) = self.runner.take() {
+            runner.stop_blocking();
+        }
+        self.events = None;
+        if let Ok(mut metrics) = self.metrics.lock() {
+            metrics.reset();
+            metrics.set_dominant_only(!filter_target);
+        }
+        // Only the filtered fallback can attribute frames to the selected
+        // game, so only it keeps stutter analysis running. The unfiltered
+        // attempt sees every application and cannot be trusted for stutter.
+        self.stutter.set_capture_active(false, None, 0);
+        let (tx, rx) = mpsc::channel();
+        let process = if filter_target {
+            Some(self.target.trim().to_owned())
+        } else {
+            None
+        };
+        let stutter_frames = filter_target.then(|| self.stutter.frame_sender());
+        match PresentMonRunner::start_all(
+            pm,
+            process.clone(),
+            Arc::clone(&self.metrics),
+            tx,
+            stutter_frames,
+        ) {
+            Ok(runner) => {
+                self.runner = Some(runner);
+                self.events = Some(rx);
+                self.capture_active = true;
+                self.capture_no_frames_since = Some(Instant::now());
+                self.last_capture_check = Instant::now();
+                self.fps = 0.0;
+                self.frame_ms = 0.0;
+                self.low1 = 0.0;
+                self.low01 = 0.0;
+                self.fps_history.clear();
+                self.frame_history.clear();
+                self.low1_history.clear();
+                self.low01_history.clear();
+                if filter_target {
+                    self.stutter.set_capture_active(true, process, 0);
+                }
+                let text = if filter_target {
+                    tr_fmt!(
+                        "Fallback capture: {}",
+                        "Резервный захват: {}",
+                        self.target.trim()
+                    )
+                } else {
+                    tr!(
+                        "Fallback capture: all windows",
+                        "Резервный захват: все окна"
+                    )
+                    .to_owned()
+                };
+                self.set_status(StatusKind::Starting, text.clone());
+                self.log_event(text);
+            }
+            Err(err) => {
+                self.capture_active = false;
+                self.set_status(
+                    StatusKind::Error,
+                    tr_fmt!(
+                        "Fallback PresentMon error: {err}",
+                        "Ошибка резервного PresentMon: {err}"
+                    ),
+                );
+            }
+        }
     }
 
     fn toggle_move_mode(&mut self) {
@@ -1375,8 +1561,10 @@ impl FpsOverlayApp {
                     }
                     self.events = None;
                     self.capture_active = false;
-                    self.stutter.set_capture_active(false, None);
+                    self.stutter.set_capture_active(false, None, 0);
                     self.capture_started_at = None;
+                    self.capture_no_frames_since = None;
+                    self.capture_fallback_used = 0;
                     if event.kind == StatusKind::Error {
                         self.log_event(tr_fmt!("ETW error · {}", "Ошибка ETW · {}", event.text));
                     }
@@ -1406,6 +1594,15 @@ impl FpsOverlayApp {
                     self.page = Page::Vram;
                     self.vram_request = true;
                 }
+                HotkeyAction::ManualFreeze => {
+                    if self.capture_active && self.cfg.stutter_enabled {
+                        self.stutter.manual();
+                        self.log_event(tr!(
+                            "Manual freeze mark saved",
+                            "Ручная отметка фриза сохранена"
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1430,9 +1627,9 @@ impl FpsOverlayApp {
             }
             let frequencies = self.cpu_freq.values();
             self.cpu_mhz_pdh = sensors::logical_average(&frequencies);
-            self.cpu_mhz_max = frequencies.into_iter().max_by(|a, b| {
-                a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-            });
+            self.cpu_mhz_max = frequencies
+                .into_iter()
+                .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         }
         self.sensor_state = self.sensors.snapshot();
         self.cpu_mhz = self
@@ -1441,10 +1638,14 @@ impl FpsOverlayApp {
         if self.cpu_mhz_max.is_none() {
             self.cpu_mhz_max = self.cpu_mhz;
         }
-        self.stutter_cpu
-            .store((self.cpu.clamp(0.0, 100.0) * 10.0) as u32, Ordering::Relaxed);
-        self.stutter_ram
-            .store((self.ram.clamp(0.0, 100.0) * 10.0) as u32, Ordering::Relaxed);
+        self.stutter_cpu.store(
+            (self.cpu.clamp(0.0, 100.0) * 10.0) as u32,
+            Ordering::Relaxed,
+        );
+        self.stutter_ram.store(
+            (self.ram.clamp(0.0, 100.0) * 10.0) as u32,
+            Ordering::Relaxed,
+        );
         self.stutter_gpu.store(
             self.gpu_usage
                 .map(|value| (value.clamp(0.0, 100.0) * 10.0) as u32)
@@ -1457,6 +1658,35 @@ impl FpsOverlayApp {
             self.frame_ms = frame_ms;
             self.low1 = low1;
             self.low01 = low01;
+        }
+        if self.capture_active {
+            if self.fps > 0.0 {
+                self.capture_no_frames_since = None;
+            } else if self.capture_no_frames_since.is_none() {
+                self.capture_no_frames_since = Some(Instant::now());
+            }
+            // A running game that produces no frames usually means PresentMon
+            // filtered everything out. Retry without its process-name filter,
+            // then (only for the foreground game) without any filter at all.
+            if self.fps <= 0.0
+                && !self.cfg.capture_all
+                && self.capture_fallback_used < 2
+                && self
+                    .capture_no_frames_since
+                    .map(|at| at.elapsed() >= Duration::from_secs(6))
+                    .unwrap_or(false)
+                && self.last_capture_check.elapsed() >= Duration::from_secs(4)
+            {
+                self.last_capture_check = Instant::now();
+                let (running, foreground) = self.capture_target_state();
+                if self.capture_fallback_used == 0 && running {
+                    self.capture_fallback_used = 1;
+                    self.start_capture_fallback(true);
+                } else if self.capture_fallback_used == 1 && running && foreground {
+                    self.capture_fallback_used = 2;
+                    self.start_capture_fallback(false);
+                }
+            }
         }
         if self.last_graph_sample.elapsed() >= Duration::from_millis(250) {
             self.last_graph_sample = Instant::now();
@@ -1529,7 +1759,11 @@ impl FpsOverlayApp {
             } else {
                 self.target.clone()
             };
-            self.status_text = tr_fmt!("Capture: {target}  ·  {:.0} FPS", "Захват: {target}  ·  {:.0} FPS", self.fps);
+            self.status_text = tr_fmt!(
+                "Capture: {target}  ·  {:.0} FPS",
+                "Захват: {target}  ·  {:.0} FPS",
+                self.fps
+            );
         }
         self.sync_watchdog();
     }
@@ -1543,9 +1777,15 @@ impl FpsOverlayApp {
         };
         self.setup_rows = vec![
             (tr!("CPU", "Процессор").to_owned(), cpu),
-            (tr!("Graphics card", "Видеокарта").to_owned(), s.gpu_full.clone()),
+            (
+                tr!("Graphics card", "Видеокарта").to_owned(),
+                s.gpu_full.clone(),
+            ),
             (tr!("RAM", "Оперативная память").to_owned(), s.ram.clone()),
-            (tr!("Motherboard", "Материнская плата").to_owned(), s.board.clone()),
+            (
+                tr!("Motherboard", "Материнская плата").to_owned(),
+                s.board.clone(),
+            ),
             (
                 tr!("Operating system", "Операционная система").to_owned(),
                 s.os_full.clone(),
@@ -1591,12 +1831,11 @@ impl FpsOverlayApp {
     fn stutter_settings(&self) -> StutterSettings {
         StutterSettings {
             enabled: self.cfg.stutter_enabled,
-            micro_ratio: self.cfg.stutter_micro_ratio,
-            freeze_ratio: self.cfg.stutter_freeze_ratio,
-            buffer_secs: self.cfg.stutter_buffer_secs,
+            micro_ms: self.cfg.stutter_micro_ms,
+            freeze_ms: self.cfg.stutter_freeze_ms,
+            median_extra_ms: self.cfg.stutter_median_extra_ms,
             overlay_line: self.cfg.stutter_overlay_line,
             sound: self.cfg.stutter_sound,
-            min_freeze_ms: self.cfg.stutter_min_freeze_ms,
         }
     }
 
@@ -1607,12 +1846,16 @@ impl FpsOverlayApp {
     }
 
     fn stutter_overlay_text(&self) -> Option<String> {
+        if !self.cfg.stutter_overlay_line {
+            return None;
+        }
         let notice = self.stutter.notice()?;
         Some(tr_fmt!(
-            "freeze {:.0} ms · {}",
-            "фриз {:.0} мс · {}",
+            "freeze {:.0} ms · {}{}",
+            "фриз {:.0} мс · {}{}",
             notice.duration_ms,
-            cause_label(notice.cause)
+            cause_label(notice.cause),
+            if notice.analyzing { "…" } else { "" }
         ))
     }
 
@@ -1692,7 +1935,9 @@ impl FpsOverlayApp {
                     tr_fmt!("{:.1}/{:.1} GB", "{:.1}/{:.1} ГБ", u / 1024.0, t / 1024.0),
                     Some((u / t * 100.0).clamp(0.0, 100.0)),
                 )),
-                (None, Some(t)) if t > 0.0 => Some((tr_fmt!("{:.1} GB", "{:.1} ГБ", t / 1024.0), None)),
+                (None, Some(t)) if t > 0.0 => {
+                    Some((tr_fmt!("{:.1} GB", "{:.1} ГБ", t / 1024.0), None))
+                }
                 _ => None,
             }
         }
@@ -1710,11 +1955,7 @@ impl FpsOverlayApp {
                     size,
                 });
             }
-            segments.push(OverlaySegment {
-                text,
-                color,
-                size,
-            });
+            segments.push(OverlaySegment { text, color, size });
         }
 
         let manual = self.cfg.manual_mode();
@@ -1723,17 +1964,41 @@ impl FpsOverlayApp {
         let live = self.capture_active && self.fps > 0.0;
         let demo = preview && !live;
 
-        let mut cpu_temp = if fresh { self.sensor_state.cpu_temp_c } else { None };
-        let mut gpu_temp = if fresh { self.sensor_state.gpu_temp_c } else { None };
-        let mut hotspot = if fresh { self.sensor_state.gpu_hotspot_c } else { None };
-        let mut gpu_clock = if fresh { self.sensor_state.gpu_clock_mhz } else { None };
+        let mut cpu_temp = if fresh {
+            self.sensor_state.cpu_temp_c
+        } else {
+            None
+        };
+        let mut gpu_temp = if fresh {
+            self.sensor_state.gpu_temp_c
+        } else {
+            None
+        };
+        let mut hotspot = if fresh {
+            self.sensor_state.gpu_hotspot_c
+        } else {
+            None
+        };
+        let mut gpu_clock = if fresh {
+            self.sensor_state.gpu_clock_mhz
+        } else {
+            None
+        };
         let mut gpu_memory_clock = if fresh {
             self.sensor_state.gpu_memory_clock_mhz
         } else {
             None
         };
-        let mut cpu_power = if fresh { self.sensor_state.cpu_power_w } else { None };
-        let mut gpu_power = if fresh { self.sensor_state.gpu_power_w } else { None };
+        let mut cpu_power = if fresh {
+            self.sensor_state.cpu_power_w
+        } else {
+            None
+        };
+        let mut gpu_power = if fresh {
+            self.sensor_state.gpu_power_w
+        } else {
+            None
+        };
         let mut gpu_voltage = if fresh {
             self.sensor_state.gpu_voltage_v
         } else {
@@ -1826,9 +2091,8 @@ impl FpsOverlayApp {
         let gpu_accent = theme::with_alpha(gpu_base, alpha);
         let ram_accent = theme::with_alpha(ram_base, alpha);
         let vram_accent = theme::with_alpha(vram_base, alpha);
-        let name_color = |color: Color32| {
-            theme::with_alpha(color.lerp_to_gamma(Color32::WHITE, 0.34), alpha)
-        };
+        let name_color =
+            |color: Color32| theme::with_alpha(color.lerp_to_gamma(Color32::WHITE, 0.34), alpha);
         let detail_color = |color: Color32| {
             theme::with_alpha(color, (alpha as f32 * 0.92).round().clamp(0.0, 255.0) as u8)
         };
@@ -1923,7 +2187,11 @@ impl FpsOverlayApp {
                 ));
             }
         } else if self.move_mode && !preview {
-            lines.push(OverlayLine::new(0.0).add(tr!("DRAG WINDOW", "ПЕРЕТАЩИТЕ ОКНО"), accent, base));
+            lines.push(OverlayLine::new(0.0).add(
+                tr!("DRAG WINDOW", "ПЕРЕТАЩИТЕ ОКНО"),
+                accent,
+                base,
+            ));
         } else if !preview {
             lines.push(OverlayLine::new(0.0).add("FPS  ---", accent, base));
         }
@@ -2086,21 +2354,17 @@ impl FpsOverlayApp {
                     }
                 }
                 let has_vram = vram.is_some();
-                let mut line = OverlayLine::new(base * 0.3)
-                    .add(format!("{:<4} ", "VRAM"), vram_accent, base);
+                let mut line =
+                    OverlayLine::new(base * 0.3).add(format!("{:<4} ", "VRAM"), vram_accent, base);
                 if !vram_name.is_empty() {
                     line = line.add(vram_name, name_color(vram_base), base);
                 }
-                lines.push(line.right(
-                    right,
-                    if has_vram { vram_accent } else { faint },
-                    base,
-                ));
+                lines.push(line.right(right, if has_vram { vram_accent } else { faint }, base));
             }
 
             if vis.ram {
-                let mut line = OverlayLine::new(base * 0.2)
-                    .add(format!("{:<4} ", "RAM"), ram_accent, base);
+                let mut line =
+                    OverlayLine::new(base * 0.2).add(format!("{:<4} ", "RAM"), ram_accent, base);
                 if !ram_name.trim().is_empty() {
                     line = line.add(ram_name, name_color(ram_base), base);
                 }
@@ -2109,7 +2373,11 @@ impl FpsOverlayApp {
         }
 
         if fps > 0.0 && self.move_mode && !preview {
-            lines.push(OverlayLine::new(base * 0.55).add(tr!("— drag —", "— перетащите —"), accent, base));
+            lines.push(OverlayLine::new(base * 0.55).add(
+                tr!("— drag —", "— перетащите —"),
+                accent,
+                base,
+            ));
         }
 
         if let Some(text) = self.watch_notice_text() {
@@ -2130,11 +2398,7 @@ impl FpsOverlayApp {
             ));
         }
         if let Some(text) = self.vram_watch_line(preview) {
-            lines.push(OverlayLine::new(base * 0.5).add(
-                text,
-                vram_accent,
-                (base * 0.72).max(7.0),
-            ));
+            lines.push(OverlayLine::new(base * 0.5).add(text, vram_accent, (base * 0.72).max(7.0)));
         }
 
         lines
@@ -2153,17 +2417,41 @@ impl FpsOverlayApp {
         let live = self.capture_active && self.fps > 0.0;
         let demo = (preview && !live) || self.demo_force;
 
-        let mut cpu_temp = if fresh { self.sensor_state.cpu_temp_c } else { None };
-        let mut gpu_temp = if fresh { self.sensor_state.gpu_temp_c } else { None };
-        let mut hotspot = if fresh { self.sensor_state.gpu_hotspot_c } else { None };
-        let mut gpu_clock = if fresh { self.sensor_state.gpu_clock_mhz } else { None };
+        let mut cpu_temp = if fresh {
+            self.sensor_state.cpu_temp_c
+        } else {
+            None
+        };
+        let mut gpu_temp = if fresh {
+            self.sensor_state.gpu_temp_c
+        } else {
+            None
+        };
+        let mut hotspot = if fresh {
+            self.sensor_state.gpu_hotspot_c
+        } else {
+            None
+        };
+        let mut gpu_clock = if fresh {
+            self.sensor_state.gpu_clock_mhz
+        } else {
+            None
+        };
         let mut gpu_memory_clock = if fresh {
             self.sensor_state.gpu_memory_clock_mhz
         } else {
             None
         };
-        let mut cpu_power = if fresh { self.sensor_state.cpu_power_w } else { None };
-        let mut gpu_power = if fresh { self.sensor_state.gpu_power_w } else { None };
+        let mut cpu_power = if fresh {
+            self.sensor_state.cpu_power_w
+        } else {
+            None
+        };
+        let mut gpu_power = if fresh {
+            self.sensor_state.gpu_power_w
+        } else {
+            None
+        };
         let mut gpu_voltage = if fresh {
             self.sensor_state.gpu_voltage_v
         } else {
@@ -2362,16 +2650,12 @@ impl FpsOverlayApp {
     fn show_main_ui(&mut self, root: &mut Ui, ctx: &egui::Context) {
         egui::Panel::left("sidebar")
             .exact_size(188.0)
-            .frame(
-                Frame::NONE
-                    .fill(theme::SIDEBAR)
-                    .inner_margin(Margin {
-                        left: 12,
-                        right: 12,
-                        top: 14,
-                        bottom: 12,
-                    }),
-            )
+            .frame(Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin {
+                left: 12,
+                right: 12,
+                top: 14,
+                bottom: 12,
+            }))
             .show(root, |ui| self.sidebar_ui(ui));
 
         egui::CentralPanel::default_margins()
@@ -2524,7 +2808,8 @@ impl FpsOverlayApp {
                     );
                     ui.label(
                         RichText::new(tr_fmt!(
-                            "PresentMon {} · no injection", "PresentMon {} · без инжекта",
+                            "PresentMon {} · no injection",
+                            "PresentMon {} · без инжекта",
                             presentmon::PRESENTMON_VERSION
                         ))
                         .size(7.8)
@@ -2571,7 +2856,11 @@ impl FpsOverlayApp {
                                     tr!("Disabled", "Отключено")
                                 })
                                 .size(9.5)
-                                .color(if enabled { TEXT } else { MUTED }),
+                                .color(if enabled {
+                                    TEXT
+                                } else {
+                                    MUTED
+                                }),
                             );
                         });
                     }
@@ -2593,10 +2882,15 @@ impl FpsOverlayApp {
         let (tx, rx) = mpsc::channel();
         self.hardware_rx = Some(rx);
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                collect_hardware_inventory,
-            ))
-            .map_err(|_| tr!("Hardware data collection interrupted", "Сбор данных о железе прерван").to_owned());
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(collect_hardware_inventory))
+                    .map_err(|_| {
+                        tr!(
+                            "Hardware data collection interrupted",
+                            "Сбор данных о железе прерван"
+                        )
+                        .to_owned()
+                    });
             let _ = tx.send(result);
         });
     }
@@ -2620,7 +2914,13 @@ impl FpsOverlayApp {
                 self.hardware_rx = Some(rx);
             }
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.hardware_error = Some(tr!("Hardware data collection thread ended", "Поток сбора данных завершился").to_owned());
+                self.hardware_error = Some(
+                    tr!(
+                        "Hardware data collection thread ended",
+                        "Поток сбора данных завершился"
+                    )
+                    .to_owned(),
+                );
                 self.hardware_loading = false;
             }
         }
@@ -2640,9 +2940,12 @@ impl FpsOverlayApp {
                         .family(theme::bold_family()),
                 );
                 ui.label(
-                    RichText::new(tr!("CPU, graphics, memory, board, BIOS and drives", "Процессор, графика, память, плата, BIOS и накопители"))
-                        .size(9.6)
-                        .color(MUTED),
+                    RichText::new(tr!(
+                        "CPU, graphics, memory, board, BIOS and drives",
+                        "Процессор, графика, память, плата, BIOS и накопители"
+                    ))
+                    .size(9.6)
+                    .color(MUTED),
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2669,13 +2972,19 @@ impl FpsOverlayApp {
                 theme::card_head_bold(
                     ui,
                     tr!("Collecting data", "Собираю данные"),
-                    tr!("WMI / CIM · Get-PhysicalDisk · drive type detection", "WMI / CIM · Get-PhysicalDisk · определение типа накопителей"),
+                    tr!(
+                        "WMI / CIM · Get-PhysicalDisk · drive type detection",
+                        "WMI / CIM · Get-PhysicalDisk · определение типа накопителей"
+                    ),
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new(tr!("This takes a few seconds. The window remains responsive.", "Это займёт пару секунд. Окно продолжает работать."))
-                        .size(9.5)
-                        .color(MUTED),
+                    RichText::new(tr!(
+                        "This takes a few seconds. The window remains responsive.",
+                        "Это займёт пару секунд. Окно продолжает работать."
+                    ))
+                    .size(9.5)
+                    .color(MUTED),
                 );
             });
             return;
@@ -2683,15 +2992,25 @@ impl FpsOverlayApp {
 
         let Some(hardware) = self.hardware.clone() else {
             theme::card(ui, |ui| {
-                theme::card_head_bold(ui, tr!("Data unavailable", "Данные недоступны"), tr!("Failed to collect inventory", "Не удалось собрать инвентаризацию"));
+                theme::card_head_bold(
+                    ui,
+                    tr!("Data unavailable", "Данные недоступны"),
+                    tr!(
+                        "Failed to collect inventory",
+                        "Не удалось собрать инвентаризацию"
+                    ),
+                );
                 ui.add_space(6.0);
                 if let Some(error) = &self.hardware_error {
                     ui.label(RichText::new(error).size(9.3).color(RED));
                 }
                 ui.label(
-                    RichText::new(tr!("Click Refresh to try again.", "Нажмите «Обновить», чтобы повторить попытку."))
-                        .size(9.3)
-                        .color(FAINT),
+                    RichText::new(tr!(
+                        "Click Refresh to try again.",
+                        "Нажмите «Обновить», чтобы повторить попытку."
+                    ))
+                    .size(9.3)
+                    .color(FAINT),
                 );
             });
             return;
@@ -2699,14 +3018,22 @@ impl FpsOverlayApp {
 
         let os_color = theme::GREEN;
         theme::card(ui, |ui| {
-            theme::card_head_bold(ui, tr!("System", "Система"), tr!("Operating system, board and BIOS", "Операционная система, плата и BIOS"));
+            theme::card_head_bold(
+                ui,
+                tr!("System", "Система"),
+                tr!(
+                    "Operating system, board and BIOS",
+                    "Операционная система, плата и BIOS"
+                ),
+            );
             ui.add_space(6.0);
             win_row(ui, tr!("OS", "ОС"), &hardware.os_name, TEXT);
             win_row(
                 ui,
                 tr!("Version", "Версия"),
                 &tr_fmt!(
-                    "{} · build {}", "{} · сборка {}",
+                    "{} · build {}",
+                    "{} · сборка {}",
                     if hardware.os_version.is_empty() {
                         tr!("n/a", "н/д")
                     } else {
@@ -2730,7 +3057,12 @@ impl FpsOverlayApp {
                 },
                 MUTED,
             );
-            win_row(ui, tr!("Motherboard", "Материнская плата"), &hardware.board, TEXT);
+            win_row(
+                ui,
+                tr!("Motherboard", "Материнская плата"),
+                &hardware.board,
+                TEXT,
+            );
             win_row(ui, "BIOS", &hardware.bios, MUTED);
         });
 
@@ -2742,7 +3074,11 @@ impl FpsOverlayApp {
             ui.vertical(|ui| {
                 ui.set_width(width);
                 theme::card(ui, |ui| {
-                    theme::card_head_bold(ui, tr!("CPU", "Процессор"), tr!("Cores, threads and socket", "Ядра, потоки и сокет"));
+                    theme::card_head_bold(
+                        ui,
+                        tr!("CPU", "Процессор"),
+                        tr!("Cores, threads and socket", "Ядра, потоки и сокет"),
+                    );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(if hardware.cpu_name.is_empty() {
@@ -2786,7 +3122,14 @@ impl FpsOverlayApp {
             ui.vertical(|ui| {
                 ui.set_width(width);
                 theme::card(ui, |ui| {
-                    theme::card_head_bold(ui, tr!("Graphics", "Графика"), tr!("GPU · discrete and integrated", "GPU · дискретная и встроенная"));
+                    theme::card_head_bold(
+                        ui,
+                        tr!("Graphics", "Графика"),
+                        tr!(
+                            "GPU · discrete and integrated",
+                            "GPU · дискретная и встроенная"
+                        ),
+                    );
                     ui.add_space(6.0);
                     if hardware.gpus.is_empty() {
                         win_row(ui, "GPU", tr!("not detected", "не обнаружена"), FAINT);
@@ -2805,7 +3148,11 @@ impl FpsOverlayApp {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 theme::pill(
                                     ui,
-                                    if gpu.integrated { "iGPU" } else { tr!("discrete", "дискретная") },
+                                    if gpu.integrated {
+                                        "iGPU"
+                                    } else {
+                                        tr!("discrete", "дискретная")
+                                    },
                                     if gpu.integrated { AMBER } else { theme::GREEN },
                                 );
                             });
@@ -2838,15 +3185,23 @@ impl FpsOverlayApp {
                     "{} · {} {}",
                     format_size(hardware.ram_total_bytes),
                     module_count,
-                    plural_ru(module_count, tr!("module", "планка"), tr!("modules", "планки"), tr!("modules", "плашек"))
+                    plural_ru(
+                        module_count,
+                        tr!("module", "планка"),
+                        tr!("modules", "планки"),
+                        tr!("modules", "плашек")
+                    )
                 ),
             );
             ui.add_space(6.0);
             if module_count == 0 {
                 ui.label(
-                    RichText::new(tr!("Could not read memory modules via SMBIOS", "Модули не удалось прочитать через SMBIOS"))
-                        .size(9.3)
-                        .color(FAINT),
+                    RichText::new(tr!(
+                        "Could not read memory modules via SMBIOS",
+                        "Модули не удалось прочитать через SMBIOS"
+                    ))
+                    .size(9.3)
+                    .color(FAINT),
                 );
             }
             for module in &hardware.ram_modules {
@@ -2874,11 +3229,7 @@ impl FpsOverlayApp {
                             .family(theme::semibold_family()),
                     );
                     if !module.manufacturer.is_empty() {
-                        ui.label(
-                            RichText::new(&module.manufacturer)
-                                .size(9.2)
-                                .color(MUTED),
-                        );
+                        ui.label(RichText::new(&module.manufacturer).size(9.2).color(MUTED));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
@@ -2908,7 +3259,8 @@ impl FpsOverlayApp {
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new(tr_fmt!(
-                        "Slots: {} · used {}", "Слотов: {} · занято {}",
+                        "Slots: {} · used {}",
+                        "Слотов: {} · занято {}",
                         slot_count,
                         module_count
                     ))
@@ -2927,15 +3279,23 @@ impl FpsOverlayApp {
                 &format!(
                     "{} {} · NVMe / SATA SSD / HDD / USB",
                     disk_count,
-                    plural_ru(disk_count, tr!("drive", "диск"), tr!("drives", "диска"), tr!("drives", "дисков"))
+                    plural_ru(
+                        disk_count,
+                        tr!("drive", "диск"),
+                        tr!("drives", "диска"),
+                        tr!("drives", "дисков")
+                    )
                 ),
             );
             ui.add_space(6.0);
             if disk_count == 0 {
                 ui.label(
-                    RichText::new(tr!("Drive list unavailable", "Список накопителей недоступен"))
-                        .size(9.3)
-                        .color(FAINT),
+                    RichText::new(tr!(
+                        "Drive list unavailable",
+                        "Список накопителей недоступен"
+                    ))
+                    .size(9.3)
+                    .color(FAINT),
                 );
             }
             for disk in &hardware.disks {
@@ -2973,12 +3333,22 @@ impl FpsOverlayApp {
         ui.add_space(6.0);
         let updated = self
             .hardware_updated
-            .map(|at| tr_fmt!("updated {} ago", "обновлено {} назад", format_elapsed(at.elapsed())))
+            .map(|at| {
+                tr_fmt!(
+                    "updated {} ago",
+                    "обновлено {} назад",
+                    format_elapsed(at.elapsed())
+                )
+            })
             .unwrap_or_else(|| tr!("not updated yet", "ещё не обновлялось").to_owned());
         ui.label(
-            RichText::new(tr_fmt!("Source: {} · {updated}", "Источник: {} · {updated}", hardware.source))
-                .size(8.8)
-                .color(FAINT),
+            RichText::new(tr_fmt!(
+                "Source: {} · {updated}",
+                "Источник: {} · {updated}",
+                hardware.source
+            ))
+            .size(8.8)
+            .color(FAINT),
         );
     }
 
@@ -3075,7 +3445,11 @@ impl FpsOverlayApp {
             );
         });
 
-        theme::section_head(ui, tr!("Hardware", "Железо"), tr!("updated just now", "обновлено только что"));
+        theme::section_head(
+            ui,
+            tr!("Hardware", "Железо"),
+            tr!("updated just now", "обновлено только что"),
+        );
         self.hardware_grid_ui(ui);
 
         ui.add_space(8.0);
@@ -3083,10 +3457,17 @@ impl FpsOverlayApp {
         let low_series = history_tail(&self.low1_history, 240);
         theme::mini_chart(
             ui,
-            tr!("FPS history · last 60 seconds", "Динамика FPS · последние 60 секунд"),
+            tr!(
+                "FPS history · last 60 seconds",
+                "Динамика FPS · последние 60 секунд"
+            ),
             &fps_series,
             &low_series,
-            if active { tr!("live data", "живые данные") } else { tr!("session history", "история сеанса") },
+            if active {
+                tr!("live data", "живые данные")
+            } else {
+                tr!("session history", "история сеанса")
+            },
             68.0,
         );
 
@@ -3100,7 +3481,10 @@ impl FpsOverlayApp {
         let (title, color) = if live {
             (tr!("Capture active", "Захват активен"), theme::accent())
         } else if active {
-            (tr!("Waiting for first frames", "Ожидание первых кадров"), AMBER)
+            (
+                tr!("Waiting for first frames", "Ожидание первых кадров"),
+                AMBER,
+            )
         } else if self.status_kind == StatusKind::Starting {
             (tr!("Starting ETW", "Запуск ETW"), AMBER)
         } else {
@@ -3119,7 +3503,11 @@ impl FpsOverlayApp {
                 self.capture_elapsed()
             )
         } else {
-            tr!("Select a target and click Start", "Выберите цель и нажмите «Старт»").to_owned()
+            tr!(
+                "Select a target and click Start",
+                "Выберите цель и нажмите «Старт»"
+            )
+            .to_owned()
         };
         Frame::NONE
             .fill(CARD)
@@ -3188,8 +3576,16 @@ impl FpsOverlayApp {
 
     fn hardware_grid_ui(&mut self, ui: &mut Ui) {
         let fresh = self.sensor_state.fresh();
-        let cpu_temp = if fresh { self.sensor_state.cpu_temp_c } else { None };
-        let gpu_temp = if fresh { self.sensor_state.gpu_temp_c } else { None };
+        let cpu_temp = if fresh {
+            self.sensor_state.cpu_temp_c
+        } else {
+            None
+        };
+        let gpu_temp = if fresh {
+            self.sensor_state.gpu_temp_c
+        } else {
+            None
+        };
         let gpu_hotspot = if fresh {
             self.sensor_state.gpu_hotspot_c
         } else {
@@ -3200,8 +3596,16 @@ impl FpsOverlayApp {
         } else {
             None
         };
-        let cpu_power = if fresh { self.sensor_state.cpu_power_w } else { None };
-        let gpu_power = if fresh { self.sensor_state.gpu_power_w } else { None };
+        let cpu_power = if fresh {
+            self.sensor_state.cpu_power_w
+        } else {
+            None
+        };
+        let gpu_power = if fresh {
+            self.sensor_state.gpu_power_w
+        } else {
+            None
+        };
         let gpu_voltage = if fresh {
             self.sensor_state.gpu_voltage_v
         } else {
@@ -3260,14 +3664,22 @@ impl FpsOverlayApp {
         let ram_total_gb = self.system.total_memory() as f64 / 1024.0 / 1024.0 / 1024.0;
         let ram_used_gb = self.system.used_memory() as f64 / 1024.0 / 1024.0 / 1024.0;
         let ram_meta = if ram_total_gb > 0.0 {
-            tr_fmt!("{ram_used_gb:.1} / {ram_total_gb:.0} GB", "{ram_used_gb:.1} / {ram_total_gb:.0} ГБ")
+            tr_fmt!(
+                "{ram_used_gb:.1} / {ram_total_gb:.0} GB",
+                "{ram_used_gb:.1} / {ram_total_gb:.0} ГБ"
+            )
         } else {
             tr!("n/a", "н/д").to_owned()
         };
         let mut vram_parts = Vec::new();
         match (vram_used, vram_total) {
             (Some(used), Some(total)) if total > 0.0 => {
-                vram_parts.push(tr_fmt!("{:.1} / {:.1} GB", "{:.1} / {:.1} ГБ", used / 1024.0, total / 1024.0));
+                vram_parts.push(tr_fmt!(
+                    "{:.1} / {:.1} GB",
+                    "{:.1} / {:.1} ГБ",
+                    used / 1024.0,
+                    total / 1024.0
+                ));
             }
             (_, Some(total)) if total > 0.0 => {
                 vram_parts.push(tr_fmt!("{:.1} GB", "{:.1} ГБ", total / 1024.0));
@@ -3382,7 +3794,11 @@ impl FpsOverlayApp {
                 } else {
                     tr!("Stopped · waiting to start", "Остановлена · ждёт старта").to_owned()
                 },
-                if self.capture_active { theme::GREEN } else { FAINT },
+                if self.capture_active {
+                    theme::GREEN
+                } else {
+                    FAINT
+                },
             );
             theme::system_card(
                 ui,
@@ -3435,10 +3851,18 @@ impl FpsOverlayApp {
             });
         });
 
-        theme::section_head(ui, tr!("Quick start", "Быстрый запуск"), tr!("last target", "последняя цель"));
+        theme::section_head(
+            ui,
+            tr!("Quick start", "Быстрый запуск"),
+            tr!("last target", "последняя цель"),
+        );
         self.quick_launch_ui(ui);
 
-        theme::section_head(ui, tr!("Session", "Сеанс"), tr!("log and hotkeys", "журнал и клавиши"));
+        theme::section_head(
+            ui,
+            tr!("Session", "Сеанс"),
+            tr!("log and hotkeys", "журнал и клавиши"),
+        );
         self.session_ui(ui);
         let _ = ctx;
     }
@@ -3456,9 +3880,12 @@ impl FpsOverlayApp {
                     );
                     ui.add(
                         Label::new(
-                            RichText::new(tr!("Game process from the list or manually", "Процесс игры из списка или вручную"))
-                                .size(8.3)
-                                .color(FAINT),
+                            RichText::new(tr!(
+                                "Game process from the list or manually",
+                                "Процесс игры из списка или вручную"
+                            ))
+                            .size(8.3)
+                            .color(FAINT),
                         )
                         .wrap(),
                     );
@@ -3510,16 +3937,17 @@ impl FpsOverlayApp {
             let mut picked: Option<String> = None;
             if names.is_empty() {
                 ui.label(
-                    RichText::new(tr!("No visible processes — click refresh", "Нет видимых процессов — нажмите обновить"))
-                        .size(9.0)
-                        .color(FAINT),
+                    RichText::new(tr!(
+                        "No visible processes — click refresh",
+                        "Нет видимых процессов — нажмите обновить"
+                    ))
+                    .size(9.0)
+                    .color(FAINT),
                 );
             } else {
                 let mut ordered: Vec<&String> = Vec::with_capacity(names.len());
                 if !current.is_empty() {
-                    if let Some(selected) = names
-                        .iter()
-                        .find(|name| name.to_lowercase() == current)
+                    if let Some(selected) = names.iter().find(|name| name.to_lowercase() == current)
                     {
                         ordered.push(selected);
                     }
@@ -3537,15 +3965,18 @@ impl FpsOverlayApp {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 3.0;
                         for name in ordered {
-                            let selected =
-                                !current.is_empty() && name.to_lowercase() == current;
+                            let selected = !current.is_empty() && name.to_lowercase() == current;
                             let letter = name.chars().next().unwrap_or('?');
                             if theme::process_row(
                                 ui,
                                 letter,
                                 icons.get(name).and_then(|icon| icon.as_ref()),
                                 name,
-                                if selected { tr!("selected", "выбрано") } else { "" },
+                                if selected {
+                                    tr!("selected", "выбрано")
+                                } else {
+                                    ""
+                                },
                                 selected,
                             ) {
                                 picked = Some(name.clone());
@@ -3559,9 +3990,13 @@ impl FpsOverlayApp {
             }
             ui.add_space(4.0);
             ui.label(
-                RichText::new(tr_fmt!("{} visible processes", "{} видимых процессов", self.processes.len()))
-                    .size(8.0)
-                    .color(FAINT),
+                RichText::new(tr_fmt!(
+                    "{} visible processes",
+                    "{} видимых процессов",
+                    self.processes.len()
+                ))
+                .size(8.0)
+                .color(FAINT),
             );
         });
         if refresh_clicked {
@@ -3572,7 +4007,14 @@ impl FpsOverlayApp {
 
     fn mode_panel_ui(&mut self, ui: &mut Ui) {
         theme::card(ui, |ui| {
-            theme::card_head(ui, tr!("Capture mode", "Режим захвата"), tr!("How PresentMon captures frames", "Как PresentMon собирает кадры"));
+            theme::card_head(
+                ui,
+                tr!("Capture mode", "Режим захвата"),
+                tr!(
+                    "How PresentMon captures frames",
+                    "Как PresentMon собирает кадры"
+                ),
+            );
             ui.add_space(7.0);
             let width = ui.available_width();
             let all = self.cfg.capture_all;
@@ -3580,7 +4022,10 @@ impl FpsOverlayApp {
                 ui,
                 width,
                 tr!("Single application", "Одно приложение"),
-                tr!("Only the selected process. Clean FPS and low metrics.", "Только выбранный процесс. Чистые FPS и low-показатели."),
+                tr!(
+                    "Only the selected process. Clean FPS and low metrics.",
+                    "Только выбранный процесс. Чистые FPS и low-показатели."
+                ),
                 !all,
             ) && !self.capture_active
             {
@@ -3593,7 +4038,10 @@ impl FpsOverlayApp {
                 ui,
                 width,
                 tr!("All windows", "Все окна"),
-                tr!("All system presentations. FPS from the dominant application.", "Все показы системы. FPS по доминирующему приложению."),
+                tr!(
+                    "All system presentations. FPS from the dominant application.",
+                    "Все показы системы. FPS по доминирующему приложению."
+                ),
                 all,
             ) && !self.capture_active
             {
@@ -3604,9 +4052,12 @@ impl FpsOverlayApp {
             if self.capture_active {
                 ui.add_space(5.0);
                 ui.label(
-                    RichText::new(tr!("Stop capture to change the mode", "Остановите захват, чтобы сменить режим"))
-                        .size(8.0)
-                        .color(FAINT),
+                    RichText::new(tr!(
+                        "Stop capture to change the mode",
+                        "Остановите захват, чтобы сменить режим"
+                    ))
+                    .size(8.0)
+                    .color(FAINT),
                 );
             }
         });
@@ -3622,11 +4073,7 @@ impl FpsOverlayApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    theme::status_dot(
-                        ui,
-                        if active { theme::accent() } else { FAINT },
-                        active,
-                    );
+                    theme::status_dot(ui, if active { theme::accent() } else { FAINT }, active);
                     ui.add_space(1.0);
                     ui.vertical(|ui| {
                         ui.label(
@@ -3643,7 +4090,11 @@ impl FpsOverlayApp {
                             RichText::new(if active {
                                 format!("{} · ETW FPSOverlay", self.capture_elapsed())
                             } else {
-                                tr!("Ready to start an ETW session", "Готов к запуску ETW-сессии").to_owned()
+                                tr!(
+                                    "Ready to start an ETW session",
+                                    "Готов к запуску ETW-сессии"
+                                )
+                                .to_owned()
                             })
                             .size(8.0)
                             .color(MUTED),
@@ -3716,12 +4167,15 @@ impl FpsOverlayApp {
                             Color32::WHITE,
                         );
                     } else {
-                        ui.painter()
-                            .rect_filled(icon, CornerRadius::same(7), CARD2);
+                        ui.painter().rect_filled(icon, CornerRadius::same(7), CARD2);
                         ui.painter().text(
                             icon.center(),
                             Align2::CENTER_CENTER,
-                            name.chars().next().unwrap_or('?').to_uppercase().to_string(),
+                            name.chars()
+                                .next()
+                                .unwrap_or('?')
+                                .to_uppercase()
+                                .to_string(),
                             FontId::new(11.0, theme::semibold_family()),
                             if has_target || self.cfg.capture_all {
                                 theme::accent()
@@ -3746,7 +4200,10 @@ impl FpsOverlayApp {
                             RichText::new(if self.cfg.capture_all {
                                 tr!("All windows · last launch", "Все окна · последний запуск")
                             } else {
-                                tr!("Single application · last launch", "Одно приложение · последний запуск")
+                                tr!(
+                                    "Single application · last launch",
+                                    "Одно приложение · последний запуск"
+                                )
                             })
                             .size(8.0)
                             .color(FAINT),
@@ -3809,7 +4266,11 @@ impl FpsOverlayApp {
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
                         theme::keycap(ui, "Ctrl + Alt + M");
-                        ui.label(RichText::new(tr!("Move", "Перемещение")).size(8.5).color(MUTED));
+                        ui.label(
+                            RichText::new(tr!("Move", "Перемещение"))
+                                .size(8.5)
+                                .color(MUTED),
+                        );
                     });
                 });
             });
@@ -3831,7 +4292,11 @@ impl FpsOverlayApp {
                         .map(|(at, text)| (at.elapsed().as_secs(), text.clone()))
                         .collect();
                     if events.is_empty() {
-                        ui.label(RichText::new(tr!("No events yet", "Событий пока нет")).size(8.5).color(FAINT));
+                        ui.label(
+                            RichText::new(tr!("No events yet", "Событий пока нет"))
+                                .size(8.5)
+                                .color(FAINT),
+                        );
                     }
                     for (age, text) in events {
                         ui.horizontal(|ui| {
@@ -3938,11 +4403,94 @@ impl FpsOverlayApp {
         stutter_summary_row(
             ui,
             &summary,
-            self.cfg.stutter_micro_ratio,
-            self.cfg.stutter_freeze_ratio,
-            self.cfg.stutter_min_freeze_ms,
+            self.cfg.stutter_micro_ms,
+            self.cfg.stutter_freeze_ms,
+            &self.cfg.stutter_manual_hotkey,
         );
-        ui.add_space(10.0);
+        ui.add_space(6.0);
+
+        let mut copy = false;
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            let mut status = if !self.cfg.stutter_enabled {
+                tr!(
+                    "Analysis off · saved events can still be copied",
+                    "Анализ выключен · сохранённые события можно скопировать"
+                )
+                .to_owned()
+            } else if !self.capture_active {
+                tr!(
+                    "Capture stopped · start the game to record new freezes",
+                    "Захват остановлен · запустите игру, чтобы записывать новые фризы"
+                )
+                .to_owned()
+            } else {
+                tr_fmt!(
+                    "Event analysis {:.1} ms on a background thread",
+                    "Анализ события {:.1} мс в фоновом потоке",
+                    summary.analysis_ms
+                )
+            };
+            if self.cfg.stutter_enabled && self.capture_active {
+                if summary.etw_available {
+                    status.push_str(&tr_fmt!(
+                        " · ETW file events: {}",
+                        " · событий файлов ETW: {}",
+                        summary.etw_ops
+                    ));
+                } else if let Some(error) = &summary.etw_error {
+                    status.push_str(&tr_fmt!(
+                        " · file ETW unavailable: {error}",
+                        " · файловый ETW недоступен: {error}"
+                    ));
+                } else {
+                    status.push_str(tr!(
+                        " · file ETW is starting…",
+                        " · файловый ETW запускается…"
+                    ));
+                }
+            }
+            ui.label(RichText::new(status).size(8.2).color(FAINT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_button(
+                    ui,
+                    theme::Icon::Refresh,
+                    tr!("Clear events", "Очистить события"),
+                    CARD2,
+                    TEXT,
+                    self.stutter.has_events(),
+                    Vec2::new(126.0, 26.0),
+                ) {
+                    clear = true;
+                }
+                if action_button(
+                    ui,
+                    theme::Icon::Layers,
+                    tr!("Copy analysis", "Копировать анализ"),
+                    CARD2,
+                    TEXT,
+                    !events.is_empty(),
+                    Vec2::new(136.0, 26.0),
+                ) {
+                    copy = true;
+                }
+            });
+        });
+        if copy {
+            ui.ctx().copy_text(self.stutter_copy_text());
+        }
+        if clear {
+            self.dialog = Some(Dialog {
+                title: tr!("Clear all events?", "Очистить все события?").to_owned(),
+                text: tr!(
+                    "The event list, counters and events.json will be cleared. Saved data cannot be restored.",
+                    "Список событий, счётчики и events.json будут очищены. Восстановить данные нельзя."
+                )
+                .to_owned(),
+                action: Some(DialogAction::ClearStutterEvents),
+            });
+        }
+        ui.add_space(8.0);
 
         let freeze_count = events
             .iter()
@@ -3951,7 +4499,7 @@ impl FpsOverlayApp {
         let micro_count = events.len().saturating_sub(freeze_count);
         let labels = vec![
             tr_fmt!("All {}", "Все {}", events.len()),
-            tr_fmt!("Stutters {}", "Фризы {}", freeze_count),
+            tr_fmt!("Freezes {}", "Фризы {}", freeze_count),
             tr_fmt!("Micro {}", "Микро {}", micro_count),
         ];
         let selected_filter = match self.stutter_filter {
@@ -3982,13 +4530,10 @@ impl FpsOverlayApp {
         {
             self.stutter_selected = filtered.first().map(|event| event.id);
         }
-        let selected_event = self
-            .stutter_selected
-            .and_then(|id| self.stutter.event(id));
+        let selected_event = self.stutter_selected.and_then(|id| self.stutter.event(id));
         let available = ui.available_width();
         let list_width = 296.0f32.min((available * 0.36).max(240.0));
         let detail_width = (available - list_width - 14.0).max(320.0);
-        let mut open_vram = false;
         ui.horizontal_top(|ui| {
             let mut picked = None;
             ui.allocate_ui_with_layout(
@@ -4016,9 +4561,12 @@ impl FpsOverlayApp {
                 |ui| {
                     ui.set_width(detail_width);
                     if let Some(event) = &selected_event {
-                        open_vram = stutter_detail_ui(ui, event, self.cfg.stutter_enabled);
+                        stutter_detail_ui(ui, event, self.cfg.stutter_enabled);
                     } else if filtered.is_empty() {
-                        stutter_empty_detail(ui, tr!("No events in this filter", "В этом фильтре нет событий"));
+                        stutter_empty_detail(
+                            ui,
+                            tr!("No events in this filter", "В этом фильтре нет событий"),
+                        );
                     } else {
                         stutter_empty_detail(
                             ui,
@@ -4031,134 +4579,151 @@ impl FpsOverlayApp {
                 },
             );
         });
-        if open_vram {
-            self.page = Page::Vram;
-            self.vram_request = true;
-        }
     }
 
     fn stutter_settings_ui(&mut self, ui: &mut Ui) {
-        let mut micro = self.cfg.stutter_micro_ratio;
-        let mut freeze_ratio = self.cfg.stutter_freeze_ratio;
-        let mut min_freeze = self.cfg.stutter_min_freeze_ms;
-        let mut buffer = self.cfg.stutter_buffer_secs;
+        let mut micro = self.cfg.stutter_micro_ms;
+        let mut freeze = self.cfg.stutter_freeze_ms;
+        let mut extra = self.cfg.stutter_median_extra_ms;
         let mut overlay = self.cfg.stutter_overlay_line;
         let mut sound = self.cfg.stutter_sound;
+        let mut hotkey = self.cfg.stutter_manual_hotkey.clone();
+        let mut hotkey_committed = false;
 
         theme::card(ui, |ui| {
             ui.columns(5, |columns| {
                 let col = &mut columns[0];
-                stutter_setting_label(col, tr!("Micro-stutter (spike)", "Микрофриз (рывок)"));
-                egui::ComboBox::from_id_salt("stutter_micro_ratio")
-                    .selected_text(tr_fmt!("> {micro:.1}× median", "> {micro:.1}× медианы"))
+                stutter_setting_label(col, tr!("Micro-stutter from", "Микрофриз от"));
+                egui::ComboBox::from_id_salt("stutter_micro_ms")
+                    .selected_text(tr_fmt!("≥ {micro:.0} ms", "≥ {micro:.0} мс"))
                     .width(col.available_width())
                     .show_ui(col, |ui| {
-                        for value in [1.5f32, 2.0, 2.5, 3.0, 4.0] {
+                        for value in [25.0f32, 30.0, 35.0, 40.0] {
                             ui.selectable_value(
                                 &mut micro,
                                 value,
-                                tr_fmt!("> {value:.1}× median", "> {value:.1}× медианы"),
+                                tr_fmt!("≥ {value:.0} ms", "≥ {value:.0} мс"),
                             );
                         }
                     });
 
                 let col = &mut columns[1];
-                stutter_setting_label(col, tr!("Stutter", "Фриз"));
-                egui::ComboBox::from_id_salt("stutter_freeze_ratio")
-                    .selected_text(stutter_freeze_text(freeze_ratio, min_freeze))
+                stutter_setting_label(col, tr!("Freeze from", "Фриз от"));
+                egui::ComboBox::from_id_salt("stutter_freeze_ms")
+                    .selected_text(tr_fmt!("≥ {freeze:.0} ms", "≥ {freeze:.0} мс"))
                     .width(col.available_width())
                     .show_ui(col, |ui| {
-                        for (ratio, min_ms) in stutter_freeze_presets() {
-                            let selected = (freeze_ratio - ratio).abs() < 0.01;
-                            if ui
-                                .selectable_label(selected, stutter_freeze_text(ratio, min_ms))
-                                .clicked()
-                            {
-                                freeze_ratio = ratio;
-                                min_freeze = min_ms;
-                            }
+                        for value in [50.0f32, 60.0, 80.0, 100.0, 150.0] {
+                            ui.selectable_value(
+                                &mut freeze,
+                                value,
+                                tr_fmt!("≥ {value:.0} ms", "≥ {value:.0} мс"),
+                            );
                         }
                     });
 
                 let col = &mut columns[2];
-                stutter_setting_label(col, tr!("Buffer in memory", "Буфер в памяти"));
-                egui::ComboBox::from_id_salt("stutter_buffer_secs")
-                    .selected_text(tr_fmt!("{buffer} s", "{buffer} с"))
+                stutter_setting_label(col, tr!("Above the median", "Выше медианы"));
+                egui::ComboBox::from_id_salt("stutter_median_extra_ms")
+                    .selected_text(tr_fmt!("+{extra:.0} ms", "+{extra:.0} мс"))
                     .width(col.available_width())
                     .show_ui(col, |ui| {
-                        for value in [10u32, 15, 20, 30, 60] {
+                        for value in [8.0f32, 12.0, 16.0, 20.0] {
                             ui.selectable_value(
-                                &mut buffer,
+                                &mut extra,
                                 value,
-                                tr_fmt!("{value} s", "{value} с"),
+                                tr_fmt!("+{value:.0} ms", "+{value:.0} мс"),
                             );
                         }
                     });
 
                 let col = &mut columns[3];
-                stutter_setting_label(col, tr!("Overlay line", "Строка в оверлее"));
+                stutter_setting_label(col, tr!("Overlay and sound", "Оверлей и звук"));
                 col.horizontal(|ui| {
                     let mut value = overlay;
                     if theme::switch_color(ui, &mut value, theme::accent()) {
                         overlay = value;
                     }
                     ui.label(
-                        RichText::new(if value {
-                            tr!("On", "Вкл")
-                        } else {
-                            tr!("Off", "Выкл")
-                        })
-                        .size(8.4)
-                        .color(if value { TEXT } else { MUTED }),
+                        RichText::new(tr!("line", "строка"))
+                            .size(8.0)
+                            .color(if value { TEXT } else { MUTED }),
                     );
-                });
-
-                let col = &mut columns[4];
-                stutter_setting_label(col, tr!("Sound", "Звук"));
-                col.horizontal(|ui| {
                     let mut value = sound;
                     if theme::switch_color(ui, &mut value, theme::accent()) {
                         sound = value;
                     }
                     ui.label(
-                        RichText::new(if value {
-                            tr!("On", "Вкл")
-                        } else {
-                            tr!("Off", "Выкл")
-                        })
-                        .size(8.4)
-                        .color(if value { TEXT } else { MUTED }),
+                        RichText::new(tr!("sound", "звук"))
+                            .size(8.0)
+                            .color(if value { TEXT } else { MUTED }),
                     );
                 });
+
+                let col = &mut columns[4];
+                stutter_setting_label(col, tr!("“I saw a freeze” key", "Клавиша «Я видел фриз»"));
+                let response = col.add(
+                    egui::TextEdit::singleline(&mut hotkey)
+                        .desired_width(col.available_width())
+                        .font(FontId::new(8.8, FontFamily::Monospace)),
+                );
+                if response.lost_focus() || col.input(|i| i.key_pressed(Key::Enter)) {
+                    hotkey_committed = true;
+                }
             });
             ui.add_space(6.0);
             ui.label(
                 RichText::new(tr!(
-                    "Turning it off stops the buffer, analysis and overlay line. Saved events are kept.",
-                    "Выключите — буфер перестанет писаться, анализ и строка в оверлее остановятся. Сохранённые события останутся."
+                    "Micro 25–49.9 ms, freeze from 50 ms. A frame must also be above the 5 s median by the margin. Frames under 25 ms never count. The first 10 s and 5 s after Alt+Tab are ignored.",
+                    "Микро 25–49,9 мс, фриз от 50 мс. Кадр также должен быть выше медианы за 5 с на заданный запас. Кадры короче 25 мс не считаются. Первые 10 с и 5 с после Alt+Tab игнорируются."
                 ))
-                .size(8.4)
+                .size(8.2)
                 .color(FAINT),
             );
         });
 
-        if freeze_ratio <= micro + 0.09 {
-            freeze_ratio = (micro + 1.0).min(20.0);
+        if freeze <= micro + 0.1 {
+            freeze = (micro + 10.0).min(1000.0);
         }
+        if extra < 0.0 {
+            extra = 0.0;
+        }
+        if hotkey.len() > 32 {
+            hotkey.truncate(32);
+        }
+        let hotkey_normalized = config::normalize_stutter_hotkey(&hotkey);
+        let hotkey_changed =
+            hotkey_committed && hotkey_normalized != self.cfg.stutter_manual_hotkey;
 
-        if (micro - self.cfg.stutter_micro_ratio).abs() > 0.001
-            || (freeze_ratio - self.cfg.stutter_freeze_ratio).abs() > 0.001
-            || (min_freeze - self.cfg.stutter_min_freeze_ms).abs() > 0.001
-            || buffer != self.cfg.stutter_buffer_secs
+        if (micro - self.cfg.stutter_micro_ms).abs() > 0.001
+            || (freeze - self.cfg.stutter_freeze_ms).abs() > 0.001
+            || (extra - self.cfg.stutter_median_extra_ms).abs() > 0.001
             || overlay != self.cfg.stutter_overlay_line
             || sound != self.cfg.stutter_sound
+            || hotkey_changed
         {
-            self.cfg.stutter_micro_ratio = micro;
-            self.cfg.stutter_freeze_ratio = freeze_ratio;
-            self.cfg.stutter_min_freeze_ms = min_freeze;
-            self.cfg.stutter_buffer_secs = buffer;
+            self.cfg.stutter_micro_ms = micro;
+            self.cfg.stutter_freeze_ms = freeze;
+            self.cfg.stutter_median_extra_ms = extra;
             self.cfg.stutter_overlay_line = overlay;
             self.cfg.stutter_sound = sound;
+            if hotkey_changed {
+                self.cfg.stutter_manual_hotkey = hotkey_normalized;
+                match Hotkeys::new(&self.cfg.stutter_manual_hotkey) {
+                    Ok(hotkeys) => {
+                        self.hotkey_error = hotkeys.error.clone();
+                        self.hotkeys = Some(hotkeys);
+                        self.log_event(tr_fmt!(
+                            "Manual freeze hotkey: {}",
+                            "Клавиша ручной отметки фриза: {}",
+                            self.cfg.stutter_manual_hotkey
+                        ));
+                    }
+                    Err(err) => {
+                        self.hotkey_error = Some(err);
+                    }
+                }
+            }
             self.apply_stutter_settings();
         }
     }
@@ -4182,15 +4747,15 @@ impl FpsOverlayApp {
                 );
                 ui.add_space(12.0);
                 ui.label(
-                    RichText::new(tr!("Stutter analysis is off", "Разбор фризов отключён"))
+                    RichText::new(tr!("Stutter analysis is off", "Анализ фризов выключен"))
                         .size(16.0)
                         .color(TEXT)
                         .family(theme::semibold_family()),
                 );
                 ui.label(
                     RichText::new(tr!(
-                        "The context buffer, analysis and overlay line are stopped. Saved events remain available.",
-                        "Буфер контекста, анализ и строка в оверлее остановлены. Сохранённые события остаются доступны."
+                        "The buffer, analysis, ETW file session and overlay line are stopped. Saved events remain available.",
+                        "Буфер, анализ, файловая ETW-сессия и строка оверлея остановлены. Сохранённые события остаются доступными."
                     ))
                     .size(9.0)
                     .color(MUTED),
@@ -4241,6 +4806,83 @@ impl FpsOverlayApp {
         }
     }
 
+    fn stutter_copy_text(&self) -> String {
+        let events = self.stutter.events();
+        let summary = self.stutter.summary();
+        let mut text = String::new();
+        text.push_str(&tr_fmt!(
+            "FOD {VERSION} — stutter analysis\n",
+            "FOD {VERSION} — анализ фризов\n",
+            VERSION = VERSION
+        ));
+        text.push_str(&tr_fmt!(
+            "Thresholds: micro ≥ {:.0} ms, freeze ≥ {:.0} ms, median + {:.0} ms\n",
+            "Пороги: микро ≥ {:.0} мс, фриз ≥ {:.0} мс, медиана + {:.0} мс\n",
+            self.cfg.stutter_micro_ms,
+            self.cfg.stutter_freeze_ms,
+            self.cfg.stutter_median_extra_ms
+        ));
+        text.push_str(&tr_fmt!(
+            "Events: {} (freezes {}, micro {}), worst {:.1} ms, analysis {:.1} ms, ETW ops {}\n",
+            "События: {} (фризы {}, микро {}), худший {:.1} мс, анализ {:.1} мс, событий ETW {}\n",
+            events.len(),
+            summary.freeze,
+            summary.micro,
+            summary.worst_ms,
+            summary.analysis_ms,
+            summary.etw_ops
+        ));
+        if let Some(error) = &summary.etw_error {
+            text.push_str(&tr_fmt!(
+                "File ETW unavailable: {error}\n",
+                "Файловый ETW недоступен: {error}\n"
+            ));
+        }
+        for summary in &events {
+            let Some(event) = self.stutter.event(summary.id) else {
+                continue;
+            };
+            text.push_str(&format!(
+                "\n{} · {} · {:.0} ms · median {:.1} ms · {} ({}){}\n",
+                event.time,
+                kind_label(event.kind),
+                event.duration_ms,
+                event.median_ms,
+                cause_label(event.cause),
+                certainty_label(event.certainty),
+                if event.manual {
+                    tr!(" · manual mark", " · ручная отметка")
+                } else {
+                    ""
+                }
+            ));
+            if let Some(seconds) = event.repeat_every_s {
+                text.push_str(&tr_fmt!(
+                    "  repeats every ~{:.0} s\n",
+                    "  повторяется каждые ~{:.0} с\n",
+                    seconds
+                ));
+            }
+            for check in &event.checks {
+                let name = if check.name.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", check.name)
+                };
+                text.push_str(&format!(
+                    "  {}: {} · {:.1} / {:.1} / {:.1}{}\n",
+                    check_rule_label(check.rule),
+                    check_status_label(check.status),
+                    check.a,
+                    check.b,
+                    check.c,
+                    name
+                ));
+            }
+        }
+        text
+    }
+
     fn page_vram(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         if self.vram_request {
             self.vram_request = false;
@@ -4252,15 +4894,15 @@ impl FpsOverlayApp {
         let (mut report, mut loading, mut error) = self
             .vram_shared
             .lock()
-            .map(|state| {
-                (
-                    state.report.clone(),
-                    state.loading,
-                    state.error.clone(),
-                )
-            })
-            .unwrap_or((None, false, Some(tr!("status unavailable", "состояние недоступно").to_owned())));
-        if report.is_none() && !loading && self.last_vram_attempt.elapsed() >= Duration::from_secs(2)
+            .map(|state| (state.report.clone(), state.loading, state.error.clone()))
+            .unwrap_or((
+                None,
+                false,
+                Some(tr!("status unavailable", "состояние недоступно").to_owned()),
+            ));
+        if report.is_none()
+            && !loading
+            && self.last_vram_attempt.elapsed() >= Duration::from_secs(2)
         {
             self.request_vram_refresh(ctx);
             loading = true;
@@ -4339,7 +4981,12 @@ impl FpsOverlayApp {
                 &mut columns[2],
                 tr!("ABOVE THRESHOLD", "ВЫШЕ ПОРОГА"),
                 &format!("{above}"),
-                plural_ru(above, tr!("process", "процесс"), tr!("processes", "процесса"), tr!("processes", "процессов")),
+                plural_ru(
+                    above,
+                    tr!("process", "процесс"),
+                    tr!("processes", "процесса"),
+                    tr!("processes", "процессов"),
+                ),
                 if above > 0 { RED } else { MUTED },
             );
         });
@@ -4351,7 +4998,10 @@ impl FpsOverlayApp {
                     theme::card_head(
                         ui,
                         tr!("Threshold", "Порог"),
-                        tr!("Highlight in the table and auto-kill by the watchdog", "Подсветка в таблице и автоубийство сторожем"),
+                        tr!(
+                            "Highlight in the table and auto-kill by the watchdog",
+                            "Подсветка в таблице и автоубийство сторожем"
+                        ),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4371,7 +5021,11 @@ impl FpsOverlayApp {
                     if action_button(
                         ui,
                         theme::Icon::Refresh,
-                        if loading { tr!("Collecting…", "Сбор…") } else { tr!("Refresh", "Обновить") },
+                        if loading {
+                            tr!("Collecting…", "Сбор…")
+                        } else {
+                            tr!("Refresh", "Обновить")
+                        },
                         CARD2,
                         if loading { MUTED } else { TEXT },
                         !loading,
@@ -4380,9 +5034,12 @@ impl FpsOverlayApp {
                         self.vram_request = true;
                     }
                     let selected = if self.cfg.vram_auto_refresh { 1 } else { 0 };
-                    if let Some(index) =
-                        theme::segmented(ui, "vram_mode", &[tr!("Snapshot", "Снимок"), tr!("Auto", "Авто")], selected)
-                    {
+                    if let Some(index) = theme::segmented(
+                        ui,
+                        "vram_mode",
+                        &[tr!("Snapshot", "Снимок"), tr!("Auto", "Авто")],
+                        selected,
+                    ) {
                         self.cfg.vram_auto_refresh = index == 1;
                         self.mark_dirty();
                     }
@@ -4402,7 +5059,10 @@ impl FpsOverlayApp {
                 ui.add_space(4.0);
                 theme::info_note(
                     ui,
-                    tr!("IFEO blocking is unavailable: run as administrator. Kill and watchdog only work with processes you can access.", "IFEO-блокировка недоступна: нужен запуск от администратора. Убийство и сторож работают только с процессами, к которым есть доступ."),
+                    tr!(
+                        "IFEO blocking is unavailable: run as administrator. Kill and watchdog only work with processes you can access.",
+                        "IFEO-блокировка недоступна: нужен запуск от администратора. Убийство и сторож работают только с процессами, к которым есть доступ."
+                    ),
                 );
             }
         });
@@ -4419,7 +5079,11 @@ impl FpsOverlayApp {
                 ui.spacing_mut().item_spacing.x = columns.gap;
                 ui.add_sized(
                     [columns.process, 16.0],
-                    Label::new(RichText::new(tr!("Process", "Процесс")).size(8.2).color(FAINT)),
+                    Label::new(
+                        RichText::new(tr!("Process", "Процесс"))
+                            .size(8.2)
+                            .color(FAINT),
+                    ),
                 );
                 ui.add_sized(
                     [columns.vram, 16.0],
@@ -4427,19 +5091,30 @@ impl FpsOverlayApp {
                 );
                 ui.add_sized(
                     [columns.watch, 16.0],
-                    Label::new(RichText::new(tr!("Watch", "Следить")).size(8.2).color(FAINT)),
+                    Label::new(
+                        RichText::new(tr!("Watch", "Следить"))
+                            .size(8.2)
+                            .color(FAINT),
+                    ),
                 );
                 ui.add_sized(
                     [columns.actions, 16.0],
-                    Label::new(RichText::new(tr!("Blocking", "Блокировка")).size(8.2).color(FAINT)),
+                    Label::new(
+                        RichText::new(tr!("Blocking", "Блокировка"))
+                            .size(8.2)
+                            .color(FAINT),
+                    ),
                 );
             });
             ui.add_space(4.0);
             if let Some(err) = &error {
                 ui.label(
-                    RichText::new(tr_fmt!("Failed to get data: {err}", "Не удалось получить данные: {err}"))
-                        .size(9.0)
-                        .color(RED),
+                    RichText::new(tr_fmt!(
+                        "Failed to get data: {err}",
+                        "Не удалось получить данные: {err}"
+                    ))
+                    .size(9.0)
+                    .color(RED),
                 );
                 ui.add_space(4.0);
             }
@@ -4452,8 +5127,7 @@ impl FpsOverlayApp {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 4.0;
                             for process in &report.processes {
-                                let blocked_row =
-                                    blocked.contains(&process.name.to_lowercase());
+                                let blocked_row = blocked.contains(&process.name.to_lowercase());
                                 let watched = self
                                     .cfg
                                     .watch_processes
@@ -4480,16 +5154,25 @@ impl FpsOverlayApp {
                 Some(_) => {
                     theme::info_note(
                         ui,
-                        tr!("No processes with VRAM found. Refresh the snapshot or start a game.", "Процессы с видеопамятью не найдены. Обновите снимок или запустите игру."),
+                        tr!(
+                            "No processes with VRAM found. Refresh the snapshot or start a game.",
+                            "Процессы с видеопамятью не найдены. Обновите снимок или запустите игру."
+                        ),
                     );
                 }
                 None => {
                     theme::info_note(
                         ui,
                         if loading {
-                            tr!("Collecting VRAM counters in the background…", "Собираю счётчики видеопамяти в фоновом потоке…")
+                            tr!(
+                                "Collecting VRAM counters in the background…",
+                                "Собираю счётчики видеопамяти в фоновом потоке…"
+                            )
                         } else {
-                            tr!("Click Refresh to build the process table.", "Нажмите «Обновить», чтобы построить таблицу процессов.")
+                            tr!(
+                                "Click Refresh to build the process table.",
+                                "Нажмите «Обновить», чтобы построить таблицу процессов."
+                            )
                         },
                     );
                 }
@@ -4502,7 +5185,10 @@ impl FpsOverlayApp {
                 theme::card_head(
                     ui,
                     tr!("Blocked via IFEO", "Заблокированные через IFEO"),
-                    tr!("These processes will not start until the block is removed", "Эти процессы не запустятся, пока блокировка не снята"),
+                    tr!(
+                        "These processes will not start until the block is removed",
+                        "Эти процессы не запустятся, пока блокировка не снята"
+                    ),
                 );
                 ui.add_space(5.0);
                 let blocks = self.ifeo_blocks.clone();
@@ -4558,14 +5244,18 @@ impl FpsOverlayApp {
         ui.add_space(8.0);
         theme::info_note(
             ui,
-            tr!("The Kill button asks for confirmation. System processes and files in the Windows folder are protected. IFEO blocking prevents a process from starting at all — from autostart, manually, or via a launcher; it is forbidden for system files. Services are not disabled by this mechanism.", "Кнопка «Убить» спрашивает подтверждение. Системные процессы и файлы из папки Windows защищены. Блокировка IFEO не даст процессу запуститься вообще — ни из автозагрузки, ни вручную, ни через лаунчер; для системных файлов она запрещена. Службы этим механизмом не отключаются."),
+            tr!(
+                "The Kill button asks for confirmation. System processes and files in the Windows folder are protected. IFEO blocking prevents a process from starting at all — from autostart, manually, or via a launcher; it is forbidden for system files. Services are not disabled by this mechanism.",
+                "Кнопка «Убить» спрашивает подтверждение. Системные процессы и файлы из папки Windows защищены. Блокировка IFEO не даст процессу запуститься вообще — ни из автозагрузки, ни вручную, ни через лаунчер; для системных файлов она запрещена. Службы этим механизмом не отключаются."
+            ),
         );
 
         if let Some((pid, name)) = pending.kill {
             self.dialog = Some(Dialog {
                 title: tr!("Kill process?", "Убить процесс?").to_owned(),
                 text: tr_fmt!(
-                    "Kill {name} (PID {pid})?\nThe process will be terminated and VRAM freed.", "Убить {name} (PID {pid})?\nПроцесс будет завершён, видеопамять освободится."
+                    "Kill {name} (PID {pid})?\nThe process will be terminated and VRAM freed.",
+                    "Убить {name} (PID {pid})?\nПроцесс будет завершён, видеопамять освободится."
                 ),
                 action: Some(DialogAction::KillProcess { pid, name }),
             });
@@ -4581,7 +5271,8 @@ impl FpsOverlayApp {
                 self.dialog = Some(Dialog {
                     title: tr!("Block process startup?", "Заблокировать запуск?").to_owned(),
                     text: tr_fmt!(
-                        "Block {name} via IFEO?\n\nFOD will write a rule to the registry (Image File Execution Options). The process will not start at all: not manually, not from autostart, and not if a launcher starts it. You can remove the block with the Unblock button on this page.", "Заблокировать {name} через IFEO?\n\nFOD запишет правило в реестр (Image File Execution Options). Процесс не запустится вообще: ни вручную, ни из автозагрузки, ни если его вызовет лаунчер. Снять блокировку можно кнопкой «Разблокировать» на этой странице."
+                        "Block {name} via IFEO?\n\nFOD will write a rule to the registry (Image File Execution Options). The process will not start at all: not manually, not from autostart, and not if a launcher starts it. You can remove the block with the Unblock button on this page.",
+                        "Заблокировать {name} через IFEO?\n\nFOD запишет правило в реестр (Image File Execution Options). Процесс не запустится вообще: ни вручную, ни из автозагрузки, ни если его вызовет лаунчер. Снять блокировку можно кнопкой «Разблокировать» на этой странице."
                     ),
                     action: Some(DialogAction::BlockProcess { exe, name }),
                 });
@@ -4600,12 +5291,18 @@ impl FpsOverlayApp {
                 {
                     self.cfg.watch_processes.push(name.clone());
                 }
-                self.log_event(tr_fmt!("Watchdog enabled · {name} · threshold {threshold} MB", "Сторож включён · {name} · порог {threshold} МБ"));
+                self.log_event(tr_fmt!(
+                    "Watchdog enabled · {name} · threshold {threshold} MB",
+                    "Сторож включён · {name} · порог {threshold} МБ"
+                ));
             } else {
                 self.cfg
                     .watch_processes
                     .retain(|item| !item.eq_ignore_ascii_case(&name));
-                self.log_event(tr_fmt!("Watchdog disabled · {name}", "Сторож выключен · {name}"));
+                self.log_event(tr_fmt!(
+                    "Watchdog disabled · {name}",
+                    "Сторож выключен · {name}"
+                ));
             }
             self.cfg.normalize();
             self.mark_dirty();
@@ -4628,9 +5325,12 @@ impl FpsOverlayApp {
                         .family(theme::semibold_family()),
                 );
                 ui.label(
-                    RichText::new(tr!("How the overlay looks over the game · changes apply instantly", "Так оверлей выглядит поверх игры · изменения сразу"))
-                        .size(8.5)
-                        .color(MUTED),
+                    RichText::new(tr!(
+                        "How the overlay looks over the game · changes apply instantly",
+                        "Так оверлей выглядит поверх игры · изменения сразу"
+                    ))
+                    .size(8.5)
+                    .color(MUTED),
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4638,16 +5338,27 @@ impl FpsOverlayApp {
                 if theme::switch_color(ui, &mut show, theme::accent()) {
                     self.preview_show = show;
                 }
-                ui.label(RichText::new(tr!("Show", "Показать")).size(8.5).color(MUTED));
+                ui.label(
+                    RichText::new(tr!("Show", "Показать"))
+                        .size(8.5)
+                        .color(MUTED),
+                );
                 ui.add_space(4.0);
                 let selected = match self.preview_bg {
                     PreviewBg::Game => 0,
                     PreviewBg::Dark => 1,
                     PreviewBg::Light => 2,
                 };
-                if let Some(index) =
-                    theme::segmented(ui, "preview_bg", &[tr!("Game", "Игра"), tr!("Dark", "Тёмный"), tr!("Light", "Светлый")], selected)
-                {
+                if let Some(index) = theme::segmented(
+                    ui,
+                    "preview_bg",
+                    &[
+                        tr!("Game", "Игра"),
+                        tr!("Dark", "Тёмный"),
+                        tr!("Light", "Светлый"),
+                    ],
+                    selected,
+                ) {
                     self.preview_bg = match index {
                         1 => PreviewBg::Dark,
                         2 => PreviewBg::Light,
@@ -4665,7 +5376,10 @@ impl FpsOverlayApp {
             theme::card_head(
                 ui,
                 tr!("Overlay style", "Вид оверлея"),
-                tr!("Classic rows, large panel or compact strip", "Классические строки, крупная панель или компактная полоса"),
+                tr!(
+                    "Classic rows, large panel or compact strip",
+                    "Классические строки, крупная панель или компактная полоса"
+                ),
             );
             ui.add_space(7.0);
             let current = OverlayStyle::from_key(&self.cfg.overlay_style);
@@ -4679,11 +5393,18 @@ impl FpsOverlayApp {
                         tr!("Classic", "Классический"),
                         tr!("Rows like version 1.9", "Строки как в версии 1.9"),
                     ),
-                    (OverlayStyle::Panel, tr!("Panel", "Панель"), tr!("Large FPS, graph and bars", "Крупный FPS, график и полосы")),
+                    (
+                        OverlayStyle::Panel,
+                        tr!("Panel", "Панель"),
+                        tr!("Large FPS, graph and bars", "Крупный FPS, график и полосы"),
+                    ),
                     (
                         OverlayStyle::Compact,
                         tr!("Compact", "Компактный"),
-                        tr!("One strip: FPS, rings and graph", "Одна полоса: FPS, кольца и график"),
+                        tr!(
+                            "One strip: FPS, rings and graph",
+                            "Одна полоса: FPS, кольца и график"
+                        ),
                     ),
                 ] {
                     if theme::mode_tile(ui, width, title, subtitle, current == style) {
@@ -4715,7 +5436,10 @@ impl FpsOverlayApp {
             theme::card_head(
                 ui,
                 tr!("FPS block", "FPS-блок"),
-                tr!("Which rows to show at the top of the overlay", "Какие строки показывать в верхней части оверлея"),
+                tr!(
+                    "Which rows to show at the top of the overlay",
+                    "Какие строки показывать в верхней части оверлея"
+                ),
             );
             ui.add_space(7.0);
             ui.columns(4, |columns| {
@@ -4755,7 +5479,10 @@ impl FpsOverlayApp {
             theme::card_head(
                 ui,
                 tr!("Components", "Компоненты"),
-                tr!("Master toggles, sub-metrics and color for each block", "Мастер-тумблеры, подметрики и цвет каждого блока"),
+                tr!(
+                    "Master toggles, sub-metrics and color for each block",
+                    "Мастер-тумблеры, подметрики и цвет каждого блока"
+                ),
             );
             ui.add_space(7.0);
             let mut changed = false;
@@ -4779,9 +5506,15 @@ impl FpsOverlayApp {
             self.labels_ui(ui, ctx);
         });
         ui.add_space(8.0);
-        theme::section(ui, "position", tr!("Position and hotkeys", "Положение и клавиши"), true, |ui| {
-            self.position_ui(ui, ctx);
-        });
+        theme::section(
+            ui,
+            "position",
+            tr!("Position and hotkeys", "Положение и клавиши"),
+            true,
+            |ui| {
+                self.position_ui(ui, ctx);
+            },
+        );
     }
 
     fn appearance_ui(&mut self, ui: &mut Ui) {
@@ -4791,14 +5524,13 @@ impl FpsOverlayApp {
                 theme::card_head(
                     ui,
                     tr!("Appearance", "Внешний вид"),
-                    tr!("Font, background opacity and overlay color", "Шрифт, прозрачность фона и общий цвет оверлея"),
+                    tr!(
+                        "Font, background opacity and overlay color",
+                        "Шрифт, прозрачность фона и общий цвет оверлея"
+                    ),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    theme::pill(
-                        ui,
-                        &format!("{} px", self.cfg.font_size),
-                        theme::accent(),
-                    );
+                    theme::pill(ui, &format!("{} px", self.cfg.font_size), theme::accent());
                 });
             });
             ui.add_space(4.0);
@@ -4821,9 +5553,12 @@ impl FpsOverlayApp {
                 theme::accent(),
             );
             ui.label(
-                RichText::new(tr!("0% — no background: numbers, labels and graphs remain", "0% — без фона: остаются цифры, подписи и графики"))
-                    .size(8.0)
-                    .color(FAINT),
+                RichText::new(tr!(
+                    "0% — no background: numbers, labels and graphs remain",
+                    "0% — без фона: остаются цифры, подписи и графики"
+                ))
+                .size(8.0)
+                .color(FAINT),
             );
             ui.add_space(3.0);
             let mut unified = self.cfg.unified_color;
@@ -4836,9 +5571,12 @@ impl FpsOverlayApp {
                             .color(TEXT),
                     );
                     ui.label(
-                        RichText::new(tr!("One color for FPS and all blocks", "Один цвет для FPS и всех блоков"))
-                            .size(8.0)
-                            .color(FAINT),
+                        RichText::new(tr!(
+                            "One color for FPS and all blocks",
+                            "Один цвет для FPS и всех блоков"
+                        ))
+                        .size(8.0)
+                        .color(FAINT),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4860,7 +5598,11 @@ impl FpsOverlayApp {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(tr!("Presets", "Пресеты")).size(8.3).color(FAINT));
+                ui.label(
+                    RichText::new(tr!("Presets", "Пресеты"))
+                        .size(8.3)
+                        .color(FAINT),
+                );
                 ui.add_space(2.0);
                 for hex in [
                     "#80ff00", "#4fe3ff", "#ff7a45", "#c08bff", "#ffd166", "#ff5f6d",
@@ -4889,8 +5631,16 @@ impl FpsOverlayApp {
             strip_vendor(&self.summary.cpu_short)
         };
         let fresh = self.sensor_state.fresh();
-        let temp = if fresh { self.sensor_state.cpu_temp_c } else { None };
-        let power = if fresh { self.sensor_state.cpu_power_w } else { None };
+        let temp = if fresh {
+            self.sensor_state.cpu_temp_c
+        } else {
+            None
+        };
+        let power = if fresh {
+            self.sensor_state.cpu_power_w
+        } else {
+            None
+        };
         let mut live = format!("{:.0}%", self.cpu);
         if let Some(value) = temp {
             live.push_str(&format!(" · {value:.0}°C"));
@@ -4952,7 +5702,11 @@ impl FpsOverlayApp {
             strip_vendor(&self.summary.gpu_main)
         };
         let fresh = self.sensor_state.fresh();
-        let temp = if fresh { self.sensor_state.gpu_temp_c } else { None };
+        let temp = if fresh {
+            self.sensor_state.gpu_temp_c
+        } else {
+            None
+        };
         let hotspot = if fresh {
             self.sensor_state.gpu_hotspot_c
         } else {
@@ -4963,7 +5717,11 @@ impl FpsOverlayApp {
         } else {
             None
         };
-        let power = if fresh { self.sensor_state.gpu_power_w } else { None };
+        let power = if fresh {
+            self.sensor_state.gpu_power_w
+        } else {
+            None
+        };
         let voltage = if fresh {
             self.sensor_state.gpu_voltage_v
         } else {
@@ -5049,7 +5807,11 @@ impl FpsOverlayApp {
         let total = self.system.total_memory() as f64 / 1024.0 / 1024.0 / 1024.0;
         let used = self.system.used_memory() as f64 / 1024.0 / 1024.0 / 1024.0;
         let live = if total > 0.0 {
-            tr_fmt!("{:.0}% · {used:.1} / {total:.0} GB", "{:.0}% · {used:.1} / {total:.0} ГБ", self.ram)
+            tr_fmt!(
+                "{:.0}% · {used:.1} / {total:.0} GB",
+                "{:.0}% · {used:.1} / {total:.0} ГБ",
+                self.ram
+            )
         } else {
             format!("{:.0}%", self.ram)
         };
@@ -5065,9 +5827,12 @@ impl FpsOverlayApp {
             |ui, _color| {
                 let _ = fresh;
                 ui.label(
-                    RichText::new(tr!("load and size · no sub-metrics", "загрузка и объём · без подметрик"))
-                        .size(8.0)
-                        .color(FAINT),
+                    RichText::new(tr!(
+                        "load and size · no sub-metrics",
+                        "загрузка и объём · без подметрик"
+                    ))
+                    .size(8.0)
+                    .color(FAINT),
                 );
                 false
             },
@@ -5112,7 +5877,8 @@ impl FpsOverlayApp {
         let clock_available = self.sensor_state.gpu_memory_clock_mhz.is_some();
         let mut live = match (used, total) {
             (Some(used), Some(total)) if total > 0.0 => tr_fmt!(
-                "{:.0}% · {:.1} / {:.1} GB", "{:.0}% · {:.1} / {:.1} ГБ",
+                "{:.0}% · {:.1} / {:.1} GB",
+                "{:.0}% · {:.1} / {:.1} ГБ",
                 used / total * 100.0,
                 used / 1024.0,
                 total / 1024.0
@@ -5188,9 +5954,12 @@ impl FpsOverlayApp {
                         .family(theme::semibold_family()),
                 );
                 ui.label(
-                    RichText::new(tr!("Load, temperature and frame history", "История загрузки, температур и кадров"))
-                        .size(8.5)
-                        .color(MUTED),
+                    RichText::new(tr!(
+                        "Load, temperature and frame history",
+                        "История загрузки, температур и кадров"
+                    ))
+                    .size(8.5)
+                    .color(MUTED),
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5203,7 +5972,12 @@ impl FpsOverlayApp {
                 if let Some(index) = theme::segmented(
                     ui,
                     "graph_range",
-                    &[tr!("Off", "Выкл"), tr!("1 min", "1 мин"), tr!("5 min", "5 мин"), tr!("15 min", "15 мин")],
+                    &[
+                        tr!("Off", "Выкл"),
+                        tr!("1 min", "1 мин"),
+                        tr!("5 min", "5 мин"),
+                        tr!("15 min", "15 мин"),
+                    ],
                     selected,
                 ) {
                     let next = match index {
@@ -5230,7 +6004,11 @@ impl FpsOverlayApp {
                             self.graph_physical.clear();
                             self.log_event(tr!("Live graphs are off", "Живые графики выключены"));
                         } else {
-                            self.log_event(tr_fmt!("Graph range · {}", "Диапазон графиков · {}", next.label()));
+                            self.log_event(tr_fmt!(
+                                "Graph range · {}",
+                                "Диапазон графиков · {}",
+                                next.label()
+                            ));
                         }
                         self.mark_dirty();
                     }
@@ -5243,13 +6021,17 @@ impl FpsOverlayApp {
                 theme::card_head(
                     ui,
                     tr!("Live graphs are off", "Живые графики выключены"),
-                    tr!("History is not collected; floating windows are closed", "История не собирается, плавающие окна закрыты"),
+                    tr!(
+                        "History is not collected; floating windows are closed",
+                        "История не собирается, плавающие окна закрыты"
+                    ),
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new(
-                        tr!("Choose “1 min”, “5 min” or “15 min” to enable graphs again.", "Выберите «1 мин», «5 мин» или «15 мин», чтобы снова включить графики."),
-                    )
+                    RichText::new(tr!(
+                        "Choose “1 min”, “5 min” or “15 min” to enable graphs again.",
+                        "Выберите «1 мин», «5 мин» или «15 мин», чтобы снова включить графики."
+                    ))
                     .size(9.5)
                     .color(MUTED),
                 );
@@ -5260,7 +6042,10 @@ impl FpsOverlayApp {
             theme::card_head(
                 ui,
                 tr!("Graph windows", "Окна графиков"),
-                tr!("Separate always-on-top windows", "Отдельные окна поверх всех приложений"),
+                tr!(
+                    "Separate always-on-top windows",
+                    "Отдельные окна поверх всех приложений"
+                ),
             );
             ui.add_space(6.0);
             self.graphs_ui(ui);
@@ -5293,7 +6078,8 @@ impl FpsOverlayApp {
             ui,
             tr!("CPU · load and temperature", "CPU · загрузка и температура"),
             &tr_fmt!(
-                "{} · {} logical threads", "{} · {} логических потоков",
+                "{} · {} logical threads",
+                "{} · {} логических потоков",
                 strip_vendor(&self.summary.cpu_short),
                 self.system.cpus().len()
             ),
@@ -5369,19 +6155,20 @@ impl FpsOverlayApp {
         );
 
         ui.add_space(8.0);
-        let fps_max = fps
-            .iter()
-            .copied()
-            .fold(0.0f32, f32::max)
-            .max(60.0)
-            * 1.12;
+        let fps_max = fps.iter().copied().fold(0.0f32, f32::max).max(60.0) * 1.12;
         theme::graph_card(
             ui,
             tr!("FPS · frames and 1% low", "FPS · кадры и 1% low"),
             if active {
-                tr!("Current session · dominant application", "Текущая сессия · доминирующее приложение")
+                tr!(
+                    "Current session · dominant application",
+                    "Текущая сессия · доминирующее приложение"
+                )
             } else {
-                tr!("No active capture · session history", "Нет активного захвата · история сеанса")
+                tr!(
+                    "No active capture · session history",
+                    "Нет активного захвата · история сеанса"
+                )
             },
             &if active {
                 format!("{:.0}", self.fps)
@@ -5434,7 +6221,9 @@ impl FpsOverlayApp {
                 let pad = overlay_pad(base);
                 let lines = self.overlay_lines(base, 255, true);
                 let natural = layout_overlay(ui, &lines, pad);
-                let scale = (available / natural.width).min(max_height / natural.height).min(1.0);
+                let scale = (available / natural.width)
+                    .min(max_height / natural.height)
+                    .min(1.0);
                 let (layout, draw_pad) = if scale < 0.995 {
                     let scaled = (base * scale).max(7.0);
                     let scaled_pad = overlay_pad(scaled);
@@ -5456,9 +6245,7 @@ impl FpsOverlayApp {
                     _ => compact_geometry(ui.painter(), self.overlay_scale(), &data, &vis)
                         .size(self.overlay_scale()),
                 };
-                let fit = (available / natural.x)
-                    .min(max_height / natural.y)
-                    .min(1.0);
+                let fit = (available / natural.x).min(max_height / natural.y).min(1.0);
                 (natural.y * fit + 28.0).clamp(120.0, max_height + 28.0)
             }
         };
@@ -5504,7 +6291,11 @@ impl FpsOverlayApp {
         } else {
             match self.preview_bg {
                 PreviewBg::Game => {
-                    painter.rect_filled(backdrop, CornerRadius::same(10), Color32::from_rgb(0x0e, 0x16, 0x1e));
+                    painter.rect_filled(
+                        backdrop,
+                        CornerRadius::same(10),
+                        Color32::from_rgb(0x0e, 0x16, 0x1e),
+                    );
                     painter.circle_filled(
                         backdrop.right_top() + Vec2::new(-52.0, 22.0),
                         95.0,
@@ -5527,10 +6318,18 @@ impl FpsOverlayApp {
                     ));
                 }
                 PreviewBg::Dark => {
-                    painter.rect_filled(backdrop, CornerRadius::same(10), Color32::from_rgb(0x08, 0x0b, 0x0f));
+                    painter.rect_filled(
+                        backdrop,
+                        CornerRadius::same(10),
+                        Color32::from_rgb(0x08, 0x0b, 0x0f),
+                    );
                 }
                 PreviewBg::Light => {
-                    painter.rect_filled(backdrop, CornerRadius::same(10), Color32::from_rgb(0xd3, 0xda, 0xe4));
+                    painter.rect_filled(
+                        backdrop,
+                        CornerRadius::same(10),
+                        Color32::from_rgb(0xd3, 0xda, 0xe4),
+                    );
                 }
             }
             let grid = match self.preview_bg {
@@ -5582,7 +6381,10 @@ impl FpsOverlayApp {
             painter.text(
                 backdrop.center() + Vec2::new(0.0, 16.0),
                 Align2::CENTER_CENTER,
-                tr!("Enable Show to see the layout", "Включите «Показать», чтобы увидеть макет"),
+                tr!(
+                    "Enable Show to see the layout",
+                    "Включите «Показать», чтобы увидеть макет"
+                ),
                 FontId::new(8.5, FontFamily::Proportional),
                 FAINT,
             );
@@ -5596,14 +6398,10 @@ impl FpsOverlayApp {
         } else {
             let scale = self.overlay_scale();
             let natural = match style {
-                OverlayStyle::Panel => {
-                    panel_geometry(&painter, scale, &data, &vis).size(scale)
-                }
+                OverlayStyle::Panel => panel_geometry(&painter, scale, &data, &vis).size(scale),
                 _ => compact_geometry(&painter, scale, &data, &vis).size(scale),
             };
-            let fit = (available / natural.x)
-                .min(max_height / natural.y)
-                .min(1.0);
+            let fit = (available / natural.x).min(max_height / natural.y).min(1.0);
             let draw_scale = scale * fit;
             if style == OverlayStyle::Panel {
                 let geometry = panel_geometry(&painter, draw_scale, &data, &vis);
@@ -5726,18 +6524,38 @@ impl FpsOverlayApp {
                 });
                 ui.add_space(10.0);
                 token_section(ui, tr!("SURFACES", "ПОВЕРХНОСТИ"));
-                token_row(ui, theme::BG, tr!("Window background", "Фон окна"), "#090c10");
+                token_row(
+                    ui,
+                    theme::BG,
+                    tr!("Window background", "Фон окна"),
+                    "#090c10",
+                );
                 token_row(ui, theme::SIDEBAR, tr!("Sidebar", "Сайдбар"), "#0d1116");
                 token_row(ui, theme::CARD, tr!("Card", "Карточка"), "#13181f");
-                token_row(ui, theme::CARD2, tr!("Surface 2", "Поверхность 2"), "#181e27");
+                token_row(
+                    ui,
+                    theme::CARD2,
+                    tr!("Surface 2", "Поверхность 2"),
+                    "#181e27",
+                );
                 token_row(ui, theme::BORDER, tr!("Border", "Рамка"), "#232b36");
                 ui.add_space(6.0);
                 token_section(ui, tr!("ACCENT AND COMPONENTS", "АКЦЕНТ И КОМПОНЕНТЫ"));
-                token_row(ui, theme::accent(), tr!("Accent", "Акцент"), &self.cfg.color);
+                token_row(
+                    ui,
+                    theme::accent(),
+                    tr!("Accent", "Акцент"),
+                    &self.cfg.color,
+                );
                 token_row(ui, self.cfg_color("cpu"), "CPU", &self.cfg.color_hex("cpu"));
                 token_row(ui, self.cfg_color("gpu"), "GPU", &self.cfg.color_hex("gpu"));
                 token_row(ui, self.cfg_color("ram"), "RAM", &self.cfg.color_hex("ram"));
-                token_row(ui, self.cfg_color("vram"), "VRAM", &self.cfg.color_hex("vram"));
+                token_row(
+                    ui,
+                    self.cfg_color("vram"),
+                    "VRAM",
+                    &self.cfg.color_hex("vram"),
+                );
                 ui.add_space(6.0);
                 token_section(ui, tr!("TYPOGRAPHY", "ТИПОГРАФИКА"));
                 ui.horizontal(|ui| {
@@ -5790,16 +6608,8 @@ impl FpsOverlayApp {
     fn labels_ui(&mut self, ui: &mut Ui, _ctx: &egui::Context) {
         let manual = self.cfg.manual_mode();
         ui.horizontal(|ui| {
-            let auto_fill = if manual {
-                CARD2
-            } else {
-                theme::accent()
-            };
-            let manual_fill = if manual {
-                theme::accent()
-            } else {
-                CARD2
-            };
+            let auto_fill = if manual { CARD2 } else { theme::accent() };
+            let manual_fill = if manual { theme::accent() } else { CARD2 };
             let width = (ui.available_width() - 6.0) / 2.0;
             if ui
                 .add_sized(
@@ -5835,9 +6645,15 @@ impl FpsOverlayApp {
         ui.add_space(4.0);
         ui.label(
             RichText::new(if manual {
-                tr!("Change part names. Live values remain.", "Измените названия деталей. Живые значения останутся.")
+                tr!(
+                    "Change part names. Live values remain.",
+                    "Измените названия деталей. Живые значения останутся."
+                )
             } else {
-                tr!("Names are taken from the system automatically.", "Названия берутся из системы автоматически.")
+                tr!(
+                    "Names are taken from the system automatically.",
+                    "Названия берутся из системы автоматически."
+                )
             })
             .size(9.5)
             .color(MUTED),
@@ -5889,7 +6705,11 @@ impl FpsOverlayApp {
             }
             self.label_drafts.insert(key.clone(), draft);
             if let Some(error) = self.label_errors.get(&key) {
-                ui.label(RichText::new(tr_fmt!("Error: {error}", "Ошибка: {error}")).size(9.0).color(RED));
+                ui.label(
+                    RichText::new(tr_fmt!("Error: {error}", "Ошибка: {error}"))
+                        .size(9.0)
+                        .color(RED),
+                );
             } else {
                 ui.label(RichText::new(hint).size(9.0).color(FAINT));
             }
@@ -5901,11 +6721,19 @@ impl FpsOverlayApp {
         let mut physical = self.cfg.show_graph_physical;
         ui.columns(2, |columns| {
             let mut logical_now = logical;
-            if theme::toggle(&mut columns[0], &mut logical_now, tr!("16 logical", "16 логических")) {
+            if theme::toggle(
+                &mut columns[0],
+                &mut logical_now,
+                tr!("16 logical", "16 логических"),
+            ) {
                 logical = logical_now;
             }
             let mut physical_now = physical;
-            if theme::toggle(&mut columns[1], &mut physical_now, tr!("8 physical", "8 физических")) {
+            if theme::toggle(
+                &mut columns[1],
+                &mut physical_now,
+                tr!("8 physical", "8 физических"),
+            ) {
                 physical = physical_now;
             }
         });
@@ -5925,9 +6753,12 @@ impl FpsOverlayApp {
         }
         ui.add_space(4.0);
         ui.label(
-            RichText::new(tr!("Windows are always on top, draggable and resizable from the corner", "Окна всегда сверху, перетаскиваются и меняют размер углом"))
-                .size(9.5)
-                .color(MUTED),
+            RichText::new(tr!(
+                "Windows are always on top, draggable and resizable from the corner",
+                "Окна всегда сверху, перетаскиваются и меняют размер углом"
+            ))
+            .size(9.5)
+            .color(MUTED),
         );
     }
 
@@ -6007,9 +6838,12 @@ impl FpsOverlayApp {
                         .family(theme::semibold_family()),
                 );
                 ui.label(
-                    RichText::new(tr!("Specifications of this computer", "Характеристики этого компьютера"))
-                        .size(10.5)
-                        .color(MUTED),
+                    RichText::new(tr!(
+                        "Specifications of this computer",
+                        "Характеристики этого компьютера"
+                    ))
+                    .size(10.5)
+                    .color(MUTED),
                 );
                 ui.add_space(10.0);
                 for (title, value) in &rows {
@@ -6081,7 +6915,10 @@ impl FpsOverlayApp {
         let text = dialog.text.clone();
         let action = dialog.action.clone();
         let confirm = action.is_some();
-        let kill = matches!(action, Some(DialogAction::KillProcess { .. }));
+        let destructive = matches!(
+            action,
+            Some(DialogAction::KillProcess { .. }) | Some(DialogAction::ClearStutterEvents)
+        );
         let mut close = false;
         let mut confirmed = false;
         egui::Modal::new(egui::Id::new("dialog_modal"))
@@ -6110,7 +6947,7 @@ impl FpsOverlayApp {
                             .add_sized(
                                 Vec2::new(width, 32.0),
                                 Button::new(RichText::new(tr!("Yes", "Да")).color(Color32::WHITE))
-                                    .fill(if kill { RED } else { theme::accent() })
+                                    .fill(if destructive { RED } else { theme::accent() })
                                     .stroke(Stroke::NONE),
                             )
                             .clicked()
@@ -6205,13 +7042,13 @@ impl FpsOverlayApp {
             // Remove the 1px system strip right after the window is created.
             sysinfo_win::strip_overlay_window_frames();
         }
+        // Re-assert the topmost z-order with SetWindowPos only. Sending
+        // ViewportCommand::WindowLevel and re-applying the DWM frame
+        // attributes every couple of seconds made Windows flash a white
+        // border around the transparent overlay.
         if self.last_overlay_raise.elapsed() >= Duration::from_secs(2) {
             self.last_overlay_raise = Instant::now();
-            ctx.send_viewport_cmd_to(
-                overlay_viewport_id(),
-                ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop),
-            );
-            sysinfo_win::strip_overlay_window_frames();
+            sysinfo_win::raise_overlay_window();
         }
         self.overlay_just_shown = false;
         self.overlay_visible_last = true;
@@ -6279,6 +7116,10 @@ impl FpsOverlayApp {
                 size
             }
         };
+        // Round the width up to a coarse bucket. Without this, a changing
+        // digit (99 -> 100 FPS, 9.9 -> 10.0 ms) resized the transparent window
+        // every few seconds and could flash its unpainted surface.
+        let desired = Vec2::new((desired.x / 16.0).ceil() * 16.0, desired.y);
         let desired_changed = self
             .overlay_size_sent
             .map(|sent| (sent - desired).length() > 0.25)
@@ -6383,11 +7224,9 @@ impl FpsOverlayApp {
             }),
             _ => {
                 let font = FontId::new((10.0 * scale).max(6.5), FontFamily::Monospace);
-                let galley = ui.painter().layout_no_wrap(
-                    text.clone(),
-                    font,
-                    Color32::WHITE,
-                );
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(text.clone(), font, Color32::WHITE);
                 let pad = Vec2::new(7.0 * scale, 3.0 * scale);
                 let base_height = if style == OverlayStyle::Panel {
                     panel_geo
@@ -6428,15 +7267,17 @@ impl FpsOverlayApp {
                 if watch_response.clicked() {
                     self.page = Page::Vram;
                     self.vram_request = true;
-                    ui.ctx().send_viewport_cmd_to(
-                        ViewportId::ROOT,
-                        ViewportCommand::Focus,
-                    );
+                    ui.ctx()
+                        .send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
                 }
             }
             if response.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            } else if response.hovered() && watch_rect.map(|rect| !ui.rect_contains_pointer(rect)).unwrap_or(true) {
+            } else if response.hovered()
+                && watch_rect
+                    .map(|rect| !ui.rect_contains_pointer(rect))
+                    .unwrap_or(true)
+            {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
             if response.drag_started() {
@@ -6573,8 +7414,11 @@ impl FpsOverlayApp {
                     FontId::new(9.0, FontFamily::Proportional),
                     MUTED,
                 );
-                let close =
-                    ui.interact(close_rect, ui.scope_id().with("graph_close"), Sense::click());
+                let close = ui.interact(
+                    close_rect,
+                    ui.scope_id().with("graph_close"),
+                    Sense::click(),
+                );
                 if close.clicked() {
                     match kind {
                         GraphKind::Logical => self.cfg.show_graph_logical = false,
@@ -6589,10 +7433,8 @@ impl FpsOverlayApp {
 
                 ui.add_space(22.0);
                 let area = ui.available_rect_before_wrap();
-                let rows_rect = Rect::from_min_max(
-                    area.min,
-                    egui::pos2(area.right(), area.bottom() - 12.0),
-                );
+                let rows_rect =
+                    Rect::from_min_max(area.min, egui::pos2(area.right(), area.bottom() - 12.0));
                 let painter = ui.painter();
                 let row_height = rows_rect.height() / core_count.max(1) as f32;
                 let number_w = 26.0;
@@ -6635,11 +7477,7 @@ impl FpsOverlayApp {
                         let mut points = Vec::with_capacity(samples + 2);
                         points.push(egui::pos2(strip_left, row_rect.bottom() - 1.0));
                         for (index, sample) in history.iter().enumerate() {
-                            let value = sample
-                                .get(core)
-                                .copied()
-                                .unwrap_or(0.0)
-                                .clamp(0.0, 100.0);
+                            let value = sample.get(core).copied().unwrap_or(0.0).clamp(0.0, 100.0);
                             let x = strip_left
                                 + index as f32 / (samples - 1) as f32 * (strip_right - strip_left);
                             let y = row_rect.bottom() - 1.0 - value / 100.0 * wave_height;
@@ -6810,7 +7648,12 @@ fn win_row(ui: &mut Ui, label: &str, value: &str, color: Color32) {
     });
 }
 
-fn plural_ru(count: usize, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+fn plural_ru(
+    count: usize,
+    one: &'static str,
+    few: &'static str,
+    many: &'static str,
+) -> &'static str {
     let last = count % 10;
     let last_two = count % 100;
     if last == 1 && last_two != 11 {
@@ -6865,17 +7708,6 @@ fn strip_stat(ui: &mut Ui, value: &str, unit: &str, color: Color32) {
     );
 }
 
-fn stutter_freeze_presets() -> [(f32, f32); 5] {
-    [(2.5, 40.0), (3.0, 50.0), (3.5, 60.0), (4.0, 70.0), (5.0, 100.0)]
-}
-
-fn stutter_freeze_text(ratio: f32, min_ms: f32) -> String {
-    tr_fmt!(
-        "> {ratio:.1}× or ≥ {min_ms:.0} ms",
-        "> {ratio:.1}× или ≥ {min_ms:.0} мс"
-    )
-}
-
 fn stutter_setting_label(ui: &mut Ui, text: &str) {
     ui.label(
         RichText::new(text)
@@ -6889,9 +7721,9 @@ fn stutter_setting_label(ui: &mut Ui, text: &str) {
 fn stutter_summary_row(
     ui: &mut Ui,
     summary: &StutterSummary,
-    micro_ratio: f32,
-    freeze_ratio: f32,
-    min_freeze_ms: f32,
+    micro_ms: f32,
+    freeze_ms: f32,
+    hotkey: &str,
 ) {
     let width = ui.available_width();
     let gap = 10.0;
@@ -6903,15 +7735,15 @@ fn stutter_summary_row(
             card_width,
             tr!("MICRO-STUTTERS", "МИКРОФРИЗОВ"),
             &summary.micro.to_string(),
-            &tr_fmt!("> {micro_ratio:.1}× median", "> {micro_ratio:.1}× медианы"),
+            &tr_fmt!("≥ {micro_ms:.0} ms", "≥ {micro_ms:.0} мс"),
             theme::YELLOW,
         );
         stutter_summary_card(
             ui,
             card_width,
-            tr!("STUTTERS", "ФРИЗОВ"),
+            tr!("FREEZES", "ФРИЗОВ"),
             &summary.freeze.to_string(),
-            &stutter_freeze_text(freeze_ratio, min_freeze_ms),
+            &tr_fmt!("≥ {freeze_ms:.0} ms", "≥ {freeze_ms:.0} мс"),
             RED,
         );
         stutter_summary_card(
@@ -6929,12 +7761,18 @@ fn stutter_summary_row(
         let (cause_value, cause_sub, cause_color) = match summary.top_cause {
             Some((cause, count, total)) => (
                 short_cause_label(cause).to_owned(),
-                tr_fmt!("{count} of {total}", "{count} из {total}"),
-                cause_color(cause),
+                tr_fmt!(
+                    "{count} of {total} · mark {hotkey}",
+                    "{count} из {total} · метка {hotkey}"
+                ),
+                stutter::cause_color(cause),
             ),
             None => (
                 "—".to_owned(),
-                tr!("no events yet", "событий пока нет").to_owned(),
+                tr_fmt!(
+                    "no events yet · mark {hotkey}",
+                    "событий пока нет · метка {hotkey}"
+                ),
                 MUTED,
             ),
         };
@@ -6957,43 +7795,35 @@ fn stutter_summary_card(
     sub: &str,
     color: Color32,
 ) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 92.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 72.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(12), CARD);
+    painter.rect_filled(rect, CornerRadius::same(11), CARD);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(12),
+        CornerRadius::same(11),
         Stroke::new(1.0, BORDER),
         egui::StrokeKind::Inside,
     );
-    painter.rect_filled(
-        Rect::from_min_size(
-            rect.left_top() + Vec2::new(10.0, 0.0),
-            Vec2::new((rect.width() - 20.0).max(0.0), 1.0),
-        ),
-        CornerRadius::same(1),
-        theme::with_alpha(color, 90),
-    );
     painter.text(
-        rect.left_top() + Vec2::new(12.0, 12.0),
+        rect.left_top() + Vec2::new(12.0, 9.0),
         Align2::LEFT_TOP,
-        label.to_uppercase(),
-        FontId::new(8.3, theme::semibold_family()),
-        MUTED,
+        label,
+        FontId::new(7.8, theme::semibold_family()),
+        FAINT,
     );
     painter.text(
-        rect.left_top() + Vec2::new(12.0, 30.0),
+        rect.left_top() + Vec2::new(12.0, 24.0),
         Align2::LEFT_TOP,
         value,
-        FontId::new(21.0, theme::numeric_family()),
+        FontId::new(19.0, theme::numeric_family()),
         color,
     );
     painter.text(
-        rect.left_top() + Vec2::new(12.0, 68.0),
+        rect.left_top() + Vec2::new(12.0, 51.0),
         Align2::LEFT_TOP,
         sub,
-        FontId::new(8.0, FontFamily::Proportional),
-        FAINT,
+        FontId::new(7.9, FontFamily::Proportional),
+        MUTED,
     );
 }
 
@@ -7003,8 +7833,7 @@ fn stutter_filter_bar(ui: &mut Ui, labels: &[String], selected: usize) -> Option
         ui.spacing_mut().item_spacing.x = 6.0;
         for (index, label) in labels.iter().enumerate() {
             let width = label.chars().count() as f32 * 5.3 + 22.0;
-            let (rect, response) =
-                ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
             let active = index == selected;
             let painter = ui.painter();
             painter.rect_filled(
@@ -7048,11 +7877,7 @@ fn stutter_filter_bar(ui: &mut Ui, labels: &[String], selected: usize) -> Option
     clicked
 }
 
-fn stutter_event_list(
-    ui: &mut Ui,
-    events: &[EventSummary],
-    selected: Option<u64>,
-) -> Option<u64> {
+fn stutter_event_list(ui: &mut Ui, events: &[EventSummary], selected: Option<u64>) -> Option<u64> {
     if events.is_empty() {
         theme::subcard(ui, |ui| {
             ui.label(
@@ -7078,9 +7903,9 @@ fn stutter_event_list(
 
 fn stutter_event_card(ui: &mut Ui, event: &EventSummary, selected: bool) -> bool {
     let height = if event.repeat_every_s.is_some() {
-        106.0
+        108.0
     } else {
-        90.0
+        92.0
     };
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
@@ -7128,19 +7953,27 @@ fn stutter_event_card(ui: &mut Ui, event: &EventSummary, selected: bool) -> bool
         kind_short_label(event.kind),
         kind_color,
     );
-    stutter_badge(
+    let cause_width = stutter_badge(
         painter,
         egui::pos2(x + kind_width + 6.0, badge_y),
         short_cause_label(event.cause),
-        cause_color(event.cause),
+        stutter::cause_color(event.cause),
     );
+    if event.manual {
+        stutter_badge(
+            painter,
+            egui::pos2(x + kind_width + cause_width + 12.0, badge_y),
+            tr!("manual", "вручную"),
+            MUTED,
+        );
+    }
     painter.text(
-        rect.left_top() + Vec2::new(12.0, height - 26.0),
+        rect.left_top() + Vec2::new(12.0, height - 27.0),
         Align2::LEFT_TOP,
         tr_fmt!(
-            "confidence: {}",
+            "certainty: {}",
             "уверенность: {}",
-            confidence_label(event.confidence)
+            certainty_label(event.certainty)
         ),
         FontId::new(8.3, FontFamily::Proportional),
         MUTED,
@@ -7181,1068 +8014,584 @@ fn stutter_badge(painter: &egui::Painter, pos: egui::Pos2, text: &str, color: Co
     width
 }
 
-fn stutter_ratio_text(event: &StutterEvent) -> String {
-    if event.median_ms > 0.0 {
-        let ratio = event.duration_ms / event.median_ms;
-        if ratio >= 9.5 {
-            tr_fmt!(
-                "frame {:.0} ms — {:.0}× the median ({:.0} ms)",
-                "кадр {:.0} мс — в {:.0}× дольше медианы ({:.0} мс)",
-                event.duration_ms,
-                ratio,
-                event.median_ms
-            )
-        } else {
-            tr_fmt!(
-                "frame {:.0} ms — {:.1}× the median ({:.0} ms)",
-                "кадр {:.0} мс — в {:.1}× дольше медианы ({:.0} мс)",
-                event.duration_ms,
-                ratio,
-                event.median_ms
-            )
+fn stutter_cause_evidence(event: &StutterEvent) -> Option<String> {
+    let check = event.checks.iter().find(|check| {
+        check.rule == cause_check_rule(event.cause) && check.status == CheckStatus::Cause
+    })?;
+    let text = match check.rule {
+        CheckRule::Disk => tr_fmt!(
+            "disk operations covered {:.0} of {:.0} ms; longest {:.0} ms; disk latency {:.0} ms",
+            "операции диска заняли {:.0} из {:.0} мс; самая долгая {:.0} мс; задержка диска {:.0} мс",
+            check.a,
+            event.duration_ms,
+            check.b,
+            check.c
+        ),
+        CheckRule::Cpu => tr_fmt!(
+            "game CPU work {:.0} ms of {:.0} ms ({:.0} %)",
+            "работа CPU игры {:.0} мс из {:.0} мс ({:.0} %)",
+            check.a,
+            check.b,
+            check.c
+        ),
+        CheckRule::Gpu => tr_fmt!(
+            "GPU work {:.0} ms of {:.0} ms ({:.0} %)",
+            "работа GPU {:.0} мс из {:.0} мс ({:.0} %)",
+            check.a,
+            check.b,
+            check.c
+        ),
+        CheckRule::Driver => tr_fmt!(
+            "DPC {:.0} % · driver time {:.0} ms · game wait {:.0} %",
+            "DPC {:.0} % · время драйвера {:.0} мс · ожидание игры {:.0} %",
+            check.a,
+            check.b,
+            check.c
+        ),
+        CheckRule::Background => tr_fmt!(
+            "{}{:.0} % CPU · busy {:.0} ms · game wait {:.0} %",
+            "{}{:.0} % CPU · занято {:.0} мс · ожидание игры {:.0} %",
+            if check.name.is_empty() {
+                String::new()
+            } else {
+                format!("{}: ", check.name)
+            },
+            check.a,
+            check.b,
+            check.c
+        ),
+        CheckRule::Shaders => tr_fmt!(
+            "GPU busy {:.0} % · GPU wait {:.0} ms, CPU is not saturated",
+            "GPU занят {:.0} % · ожидание GPU {:.0} мс, CPU не перегружен",
+            check.a,
+            check.b
+        ),
+        CheckRule::Overclock => {
+            let mut text = tr_fmt!("clock drop {:.0} %", "просадка частоты {:.0} %", check.a);
+            if check.b > 0.0 {
+                text.push_str(tr!(
+                    " · display driver reset (TDR)",
+                    " · сброс драйвера дисплея (TDR)"
+                ));
+            }
+            if check.c > 0.0 {
+                text.push_str(tr!(" · WHEA hardware error", " · ошибка WHEA"));
+            }
+            text
         }
-    } else {
-        tr_fmt!(
-            "frame {:.0} ms",
-            "кадр {:.0} мс",
-            event.duration_ms
-        )
+        CheckRule::Game => tr_fmt!(
+            "delay {:.0} ms · median {:.1} ms · PC checks found no cause",
+            "задержка {:.0} мс · медиана {:.1} мс · проверки ПК не нашли причину",
+            check.a,
+            check.b
+        ),
+        _ => String::new(),
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+fn cause_check_rule(cause: Cause) -> CheckRule {
+    match cause {
+        Cause::Disk => CheckRule::Disk,
+        Cause::Cpu => CheckRule::Cpu,
+        Cause::Gpu => CheckRule::Gpu,
+        Cause::Driver => CheckRule::Driver,
+        Cause::Background => CheckRule::Background,
+        Cause::Shaders => CheckRule::Shaders,
+        Cause::Overclock => CheckRule::Overclock,
+        Cause::GameNetwork | Cause::Undetermined => CheckRule::Game,
     }
 }
 
-fn stutter_confidence_detail(event: &StutterEvent) -> String {
-    let causes = event
-        .checks
-        .iter()
-        .filter(|check| check.status == CheckStatus::Cause && check.rule != CheckRule::Game)
-        .count();
-    let consequences = event
-        .checks
-        .iter()
-        .filter(|check| check.status == CheckStatus::Consequence)
-        .count();
-    let excluded = event
-        .checks
-        .iter()
-        .filter(|check| check.status == CheckStatus::Excluded)
-        .count();
-    let unknown = event
-        .checks
-        .iter()
-        .filter(|check| check.status == CheckStatus::Unknown)
-        .count();
-    let signs = causes + consequences;
-    let repeated = event
-        .checks
-        .iter()
-        .find(|check| check.rule == CheckRule::Game)
-        .map(|check| check.a as usize)
-        .unwrap_or(0);
-    if event.cause == Cause::Game {
-        if event.confidence == Confidence::Medium {
-            return tr_fmt!(
-                "No hardware limits found — likely a game issue. Repeated {repeated} times this session. Data 3 s before and after.",
-                "Аппаратных ограничений не найдено — вероятно, проблема в самой игре. Повторялось {repeated} раз за сессию. Данные за 3 с до и после."
-            );
-        }
-        return tr!(
-            "No hardware limits found — likely a game issue. Shader compilation or asset loading is a common reason. Data 3 s before and after.",
-            "Аппаратных ограничений не найдено — вероятно, проблема в самой игре. Частая причина — компиляция шейдеров или загрузка ассетов. Данные за 3 с до и после."
+fn stutter_explanation(event: &StutterEvent) -> String {
+    match event.cause {
+        Cause::Disk => tr!(
+            "A disk operation occupied most of the delay while the game frame was waiting.",
+            "Операция диска заняла большую часть задержки, пока кадр игры ожидал."
         )
-        .to_owned();
-    }
-    if event.cause == Cause::Undetermined {
-        return tr_fmt!(
-            "Not determined: {unknown} checks had no data. Likely shader compilation or asset loading — repeat the scene to check. Data 3 s before and after.",
-            "Не определено: {unknown} проверок без данных. Вероятно, компиляция шейдеров или загрузка ассетов — повторите сцену для проверки. Данные за 3 с до и после."
-        );
-    }
-    let data = tr!("Data 3 s before and after.", "Данные за 3 с до и после.");
-    match event.confidence {
-        Confidence::High => tr_fmt!(
-            "Confidence high: {signs} signs matched, {excluded} other causes excluded. {}",
-            "Уверенность высокая: {signs} признака совпали, {excluded} других причин исключены. {}",
-            data
-        ),
-        Confidence::Medium => tr_fmt!(
-            "Confidence medium: {signs} sign matched. {}",
-            "Уверенность средняя: совпал {signs} признак. {}",
-            data
-        ),
-        Confidence::Low => {
-            if unknown > 0 {
-                tr_fmt!(
-                    "Confidence low: no clear signs, {unknown} checks had no data. {}",
-                    "Уверенность низкая: явных признаков нет, {unknown} проверок без данных. {}",
-                    data
+        .to_owned(),
+        Cause::Cpu => tr!(
+            "The game's own CPU work took almost the whole frame.",
+            "Собственная работа CPU игры заняла почти весь кадр."
+        )
+        .to_owned(),
+        Cause::Gpu => tr!(
+            "The graphics card was busy for almost the whole frame.",
+            "Видеокарта была занята почти весь кадр."
+        )
+        .to_owned(),
+        Cause::Driver => tr!(
+            "Driver or DPC work occupied the processor while the game was waiting.",
+            "Работа драйвера или DPC заняла процессор, пока игра ожидала."
+        )
+        .to_owned(),
+        Cause::Background => tr!(
+            "A background program used the processor while the game frame was waiting.",
+            "Фоновая программа использовала процессор, пока кадр игры ожидал."
+        )
+        .to_owned(),
+        Cause::Shaders => tr!(
+            "The GPU was busy without the CPU being saturated: shader compilation is likely.",
+            "GPU был занят, а CPU не перегружен: вероятна компиляция шейдеров."
+        )
+        .to_owned(),
+        Cause::Overclock => tr!(
+            "A clock drop or a hardware/driver event points to overclock instability.",
+            "Просадка частоты или событие оборудования/драйвера указывает на нестабильность разгона."
+        )
+        .to_owned(),
+        Cause::GameNetwork => {
+            if event.manual {
+                tr!(
+                    "PC frames did not stutter; the problem is probably the network or the game itself.",
+                    "Кадры ПК не тормозили; проблема, вероятно, в сети или самой игре."
                 )
+                .to_owned()
             } else {
-                tr_fmt!(
-                    "Confidence low: no clear signs. {}",
-                    "Уверенность низкая: явных признаков нет. {}",
-                    data
+                tr!(
+                    "All PC checks found no cause; the game or network is the likely source.",
+                    "Все проверки ПК не нашли причину; вероятный источник — игра или сеть."
                 )
+                .to_owned()
             }
         }
+        Cause::Undetermined => tr!(
+            "There is not enough data to name a cause. Checks marked “no data” need a retry.",
+            "Недостаточно данных, чтобы назвать причину. Проверки с отметкой «нет данных» нужно повторить."
+        )
+        .to_owned(),
+    }
+}
+
+fn stutter_actions(event: &StutterEvent) -> Vec<String> {
+    match event.cause {
+        Cause::Disk => vec![
+            tr!(
+                "Close programs that actively write to the disk during the game.",
+                "Закройте программы, которые активно пишут на диск во время игры."
+            )
+            .to_owned(),
+            tr!(
+                "Keep the game and its shader cache on an SSD.",
+                "Держите игру и её кэш шейдеров на SSD."
+            )
+            .to_owned(),
+        ],
+        Cause::Cpu => vec![
+            tr!(
+                "Lower settings that load the processor and close CPU-heavy background tasks.",
+                "Снизьте настройки, нагружающие процессор, и закройте тяжёлые фоновые задачи."
+            )
+            .to_owned(),
+        ],
+        Cause::Gpu => vec![
+            tr!(
+                "Lower GPU-heavy settings and check the graphics driver.",
+                "Снизьте настройки, нагружающие GPU, и проверьте драйвер видеокарты."
+            )
+            .to_owned(),
+        ],
+        Cause::Driver => vec![
+            tr!(
+                "Update or roll back the device driver that produced the DPC time.",
+                "Обновите или откатите драйвер устройства, который дал время DPC."
+            )
+            .to_owned(),
+        ],
+        Cause::Background => {
+            let name = event
+                .checks
+                .iter()
+                .find(|check| check.rule == CheckRule::Background)
+                .map(|check| check.name.clone())
+                .unwrap_or_default();
+            vec![if name.is_empty() {
+                tr!(
+                    "Close background programs that use the processor during the game.",
+                    "Закройте фоновые программы, использующие процессор во время игры."
+                )
+                .to_owned()
+            } else {
+                tr_fmt!("Close or limit {name}.", "Закройте или ограничьте {name}.")
+            }]
+        }
+        Cause::Shaders => {
+            vec![tr!(
+            "Let shader compilation finish and enable the game's shader pre-compilation.",
+            "Дайте компиляции шейдеров завершиться и включите предкомпиляцию шейдеров в игре."
+        )
+        .to_owned()]
+        }
+        Cause::Overclock => vec![
+            tr!(
+                "Reset the GPU/CPU overclock or raise its voltage, then repeat the test.",
+                "Сбросьте разгон GPU/CPU или поднимите напряжение, затем повторите тест."
+            )
+            .to_owned(),
+        ],
+        Cause::GameNetwork => vec![
+            tr!(
+                "Check the network path and the game server; the PC did not stutter.",
+                "Проверьте сеть и игровой сервер; ПК не тормозил."
+            )
+            .to_owned(),
+        ],
+        Cause::Undetermined => vec![
+            tr!(
+                "Repeat the test with the missing data sources enabled.",
+                "Повторите тест с включёнными недостающими источниками данных."
+            )
+            .to_owned(),
+        ],
     }
 }
 
 fn stutter_detail_ui(ui: &mut Ui, event: &StutterEvent, enabled: bool) -> bool {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!(
-                "{} · {}",
-                if event.time.is_empty() {
-                    "--:--:--"
-                } else {
-                    event.time.as_str()
-                },
-                kind_label(event.kind)
-            ))
-            .size(14.0)
-            .color(TEXT)
-            .family(theme::semibold_family()),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(stutter_ratio_text(event))
-                    .size(8.5)
-                    .color(MUTED),
-            );
-        });
-    });
-    ui.add_space(6.0);
-
-    let color = cause_color(event.cause);
-    Frame::NONE
-        .fill(theme::mix(CARD, color, 0.12))
-        .stroke(Stroke::new(1.0, theme::with_alpha(color, 80)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 9))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(tr_fmt!(
-                    "Probable cause: {}",
-                    "Вероятная причина: {}",
-                    cause_label(event.cause)
-                ))
-                .size(11.0)
-                .color(color)
-                .family(theme::semibold_family()),
-            );
-            ui.label(
-                RichText::new(stutter_confidence_detail(event))
-                    .size(8.6)
-                    .color(MUTED),
-            );
-            if let Some(seconds) = event.repeat_every_s {
+    theme::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            let kind_color = match event.kind {
+                EventKind::Freeze => RED,
+                EventKind::Micro => theme::YELLOW,
+            };
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(kind_label(event.kind))
+                            .size(14.0)
+                            .color(kind_color)
+                            .family(theme::semibold_family()),
+                    );
+                    ui.label(
+                        RichText::new(&event.time)
+                            .size(9.0)
+                            .color(FAINT)
+                            .family(theme::numeric_family()),
+                    );
+                    if event.manual {
+                        ui.label(
+                            RichText::new(tr!("manual mark", "ручная отметка"))
+                                .size(8.0)
+                                .color(MUTED),
+                        );
+                    }
+                });
                 ui.label(
                     RichText::new(tr_fmt!(
-                        "Repeats every ~{:.0} s (possibly autosave or zone loading).",
-                        "Повторяется каждые ~{:.0} с (возможно, автосохранение или загрузка зоны).",
-                        seconds
+                        "{:.0} ms · median {:.1} ms · {} · {}",
+                        "{:.0} мс · медиана {:.1} мс · {} · {}",
+                        event.duration_ms,
+                        event.median_ms,
+                        cause_label(event.cause),
+                        certainty_label(event.certainty)
                     ))
-                    .size(8.4)
-                    .color(theme::YELLOW),
+                    .size(9.0)
+                    .color(TEXT),
                 );
-            }
-            if !enabled {
-                ui.label(
-                    RichText::new(tr!(
-                        "Saved event · analysis is disabled",
-                        "Сохранённое событие · анализ отключён"
-                    ))
-                    .size(8.0)
-                    .color(FAINT),
-                );
-            }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !enabled {
+                    ui.label(
+                        RichText::new(tr!(
+                            "analysis off · saved event",
+                            "анализ выключен · сохранённое событие"
+                        ))
+                        .size(8.0)
+                        .color(FAINT),
+                    );
+                }
+            });
         });
-    ui.add_space(10.0);
-
-    let available = ui.available_width();
-    let mut open_vram = false;
-    if available >= 720.0 {
-        let left = (available * 0.55).clamp(320.0, 560.0);
-        let right = (available - left - 12.0).max(260.0);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(left, 12.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(left);
-                    stutter_chart(ui, event);
-                    ui.add_space(8.0);
-                    stutter_breakdown(ui, event);
-                },
+        if let Some(seconds) = event.repeat_every_s {
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(tr_fmt!(
+                    "Repeats every ~{:.0} s: at least three similar events with equal spacing.",
+                    "Повторяется каждые ~{:.0} с: минимум три похожих события с равным интервалом.",
+                    seconds
+                ))
+                .size(8.3)
+                .color(theme::YELLOW),
             );
-            ui.add_space(12.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(right, 12.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(right);
-                    stutter_timeline(ui, event);
-                    ui.add_space(8.0);
-                    stutter_checks(ui, event);
-                },
+        }
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(stutter_explanation(event))
+                .size(9.4)
+                .color(TEXT),
+        );
+        if let Some(evidence) = stutter_cause_evidence(event) {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(evidence)
+                    .size(8.6)
+                    .color(stutter::cause_color(event.cause)),
             );
-        });
-    } else {
+        }
+        ui.add_space(10.0);
         stutter_chart(ui, event);
-        ui.add_space(8.0);
-        stutter_breakdown(ui, event);
-        ui.add_space(8.0);
-        stutter_timeline(ui, event);
-        ui.add_space(8.0);
+        ui.add_space(10.0);
+
+        ui.label(
+            RichText::new(tr!("CHECKS", "ПРОВЕРКИ"))
+                .size(8.3)
+                .color(FAINT)
+                .family(theme::semibold_family()),
+        );
+        ui.add_space(4.0);
         stutter_checks(ui, event);
-    }
-    ui.add_space(8.0);
-    if stutter_advice(ui, event) {
-        open_vram = true;
-    }
-    open_vram
+        ui.add_space(10.0);
+
+        ui.label(
+            RichText::new(tr!("WHAT TO DO", "ЧТО ДЕЛАТЬ"))
+                .size(8.3)
+                .color(FAINT)
+                .family(theme::semibold_family()),
+        );
+        ui.add_space(4.0);
+        for action in stutter_actions(event) {
+            ui.label(RichText::new(format!("· {action}")).size(8.8).color(MUTED));
+        }
+    });
+    false
 }
 
 fn stutter_chart(ui: &mut Ui, event: &StutterEvent) {
-    theme::card(ui, |ui| {
-        ui.label(
-            RichText::new(tr!(
-                "FRAME TIME · GPU LOAD · VRAM",
-                "ВРЕМЯ КАДРА · ЗАГРУЗКА GPU · VRAM"
-            ))
-            .size(7.9)
-            .color(FAINT)
-            .family(theme::semibold_family()),
-        );
-        ui.add_space(4.0);
-        let width = ui.available_width();
-        let height = 342.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-        let painter = ui.painter().with_clip_rect(rect);
-        let plot_left = rect.left() + 34.0;
-        let plot_right = rect.right() - 8.0;
-        let frame_top = rect.top() + 18.0;
-        let frame_bottom = frame_top + 140.0;
-        let gpu_top = frame_bottom + 30.0;
-        let gpu_bottom = gpu_top + 56.0;
-        let vram_top = gpu_bottom + 28.0;
-        let vram_bottom = vram_top + 42.0;
-        let span = (plot_right - plot_left).max(1.0);
-        let x_at = |t: i32| {
-            plot_left + ((t.clamp(-3000, 3000) as f32 + 3000.0) / 6000.0) * span
-        };
-        let max_frame = event
-            .samples
-            .iter()
-            .map(|sample| sample.frame_ms)
-            .fold(event.duration_ms.max(23.0), f32::max)
-            * 1.12;
-        let max_frame = ((max_frame / 10.0).ceil() * 10.0).max(30.0);
-        let y_frame =
-            |value: f32| frame_bottom - (value.clamp(0.0, max_frame) / max_frame) * (frame_bottom - frame_top);
-        let y_percent =
-            |value: f32, top: f32, bottom: f32| bottom - (value.clamp(0.0, 100.0) / 100.0) * (bottom - top);
-
-        let faint = theme::with_alpha(FAINT, 70);
-        for (value, label) in [
-            (0.0, "0".to_owned()),
-            (max_frame / 2.0, format!("{:.0}", max_frame / 2.0)),
-            (max_frame, format!("{:.0}", max_frame)),
-        ] {
-            let y = y_frame(value);
-            painter.line_segment(
-                [egui::pos2(plot_left, y), egui::pos2(plot_right, y)],
-                Stroke::new(1.0, faint),
-            );
-            painter.text(
-                egui::pos2(plot_left - 4.0, y),
-                Align2::RIGHT_CENTER,
-                label,
-                FontId::new(7.4, FontFamily::Proportional),
-                FAINT,
-            );
+    let width = ui.available_width().max(240.0);
+    let height = 168.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(10), CARD2);
+    let plot = Rect::from_min_max(
+        rect.left_top() + Vec2::new(34.0, 12.0),
+        rect.right_bottom() - Vec2::new(12.0, 24.0),
+    );
+    let shown_ms = |sample: &stutter::EventSample| {
+        if sample.display_ms > 0.0 {
+            sample.display_ms
+        } else {
+            sample.frame_ms
         }
-        for (value, label) in [(0.0, "0".to_owned()), (50.0, "50".to_owned()), (100.0, "100".to_owned())] {
-            let y = y_percent(value, gpu_top, gpu_bottom);
-            painter.line_segment(
-                [egui::pos2(plot_left, y), egui::pos2(plot_right, y)],
-                Stroke::new(1.0, faint),
-            );
-            painter.text(
-                egui::pos2(plot_left - 4.0, y),
-                Align2::RIGHT_CENTER,
-                label,
-                FontId::new(7.4, FontFamily::Proportional),
-                FAINT,
-            );
-        }
-        for (value, label) in [(0.0, "0".to_owned()), (100.0, "100".to_owned())] {
-            let y = y_percent(value, vram_top, vram_bottom);
-            painter.line_segment(
-                [egui::pos2(plot_left, y), egui::pos2(plot_right, y)],
-                Stroke::new(1.0, faint),
-            );
-            painter.text(
-                egui::pos2(plot_left - 4.0, y),
-                Align2::RIGHT_CENTER,
-                label,
-                FontId::new(7.4, FontFamily::Proportional),
-                FAINT,
-            );
-        }
-
-        painter.text(
-            egui::pos2(plot_left, rect.top()),
-            Align2::LEFT_TOP,
-            tr!("frame, ms", "кадр, мс"),
-            FontId::new(7.4, FontFamily::Proportional),
-            MUTED,
+    };
+    let max_ms = event
+        .samples
+        .iter()
+        .map(shown_ms)
+        .chain(std::iter::once(event.median_ms))
+        .fold(0.0f32, f32::max)
+        .max(event.duration_ms)
+        .max(10.0);
+    let max_ms = (max_ms * 1.12).ceil();
+    let x_of = |t_ms: i32| {
+        let t = (t_ms as f32 / 3000.0).clamp(-1.0, 1.0);
+        plot.left() + (t + 1.0) * 0.5 * plot.width()
+    };
+    let y_of = |ms: f32| plot.bottom() - (ms / max_ms).clamp(0.0, 1.0) * plot.height();
+    for step in 1..4 {
+        let y = plot.top() + plot.height() * step as f32 / 4.0;
+        painter.line_segment(
+            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+            Stroke::new(1.0, theme::with_alpha(BORDER, 120)),
         );
+    }
+    painter.line_segment(
+        [
+            egui::pos2(plot.left(), plot.bottom()),
+            egui::pos2(plot.right(), plot.bottom()),
+        ],
+        Stroke::new(1.0, BORDER),
+    );
+    for (label, t) in [("-3 s", -3000i32), ("0", 0), ("+3 s", 3000)] {
+        let x = x_of(t);
         painter.text(
-            egui::pos2(plot_left, gpu_top - 4.0),
-            Align2::LEFT_BOTTOM,
-            tr!("GPU, %", "GPU, %"),
-            FontId::new(7.4, FontFamily::Proportional),
-            MUTED,
-        );
-        painter.text(
-            egui::pos2(plot_left, vram_top - 4.0),
-            Align2::LEFT_BOTTOM,
-            tr!("VRAM, %", "VRAM, %"),
-            FontId::new(7.4, FontFamily::Proportional),
-            MUTED,
-        );
-
-        let marker_x = x_at(0);
-        painter.add(egui::Shape::dashed_line(
-            &[
-                egui::pos2(marker_x, frame_top),
-                egui::pos2(marker_x, vram_bottom),
-            ],
-            Stroke::new(1.0, theme::with_alpha(RED, 150)),
-            3.0,
-            4.0,
-        ));
-        painter.text(
-            egui::pos2(marker_x, vram_bottom + 10.0),
+            egui::pos2(x, plot.bottom() + 5.0),
             Align2::CENTER_TOP,
-            kind_label(event.kind).to_lowercase(),
-            FontId::new(7.8, theme::semibold_family()),
-            RED,
-        );
-
-        let frame_points: Vec<egui::Pos2> = event
-            .samples
-            .iter()
-            .filter(|sample| sample.frame_ms > 0.0)
-            .map(|sample| egui::pos2(x_at(sample.t_ms), y_frame(sample.frame_ms)))
-            .collect();
-        if frame_points.len() >= 2 {
-            painter.add(egui::Shape::line(
-                frame_points,
-                Stroke::new(1.9, theme::GREEN),
-            ));
-        }
-        let reference = 16.7f32.min(max_frame);
-        painter.add(egui::Shape::dashed_line(
-            &[
-                egui::pos2(plot_left, y_frame(reference)),
-                egui::pos2(plot_right, y_frame(reference)),
-            ],
-            Stroke::new(1.0, theme::with_alpha(MUTED, 120)),
-            3.0,
-            4.0,
-        ));
-        painter.text(
-            egui::pos2(plot_right - 3.0, y_frame(reference) - 2.0),
-            Align2::RIGHT_BOTTOM,
-            tr!("16.7 ms", "16.7 мс"),
-            FontId::new(7.3, FontFamily::Proportional),
+            label,
+            FontId::new(7.6, theme::numeric_family()),
             FAINT,
         );
-        painter.text(
-            egui::pos2(x_at(0) + 6.0, y_frame(event.duration_ms) - 9.0),
-            Align2::LEFT_CENTER,
-            tr_fmt!("{:.0} ms", "{:.0} мс", event.duration_ms),
-            FontId::new(8.0, theme::semibold_family()),
-            RED,
-        );
-
-        let gpu_points: Vec<egui::Pos2> = event
-            .samples
-            .iter()
-            .map(|sample| {
-                egui::pos2(
-                    x_at(sample.t_ms),
-                    y_percent(sample.gpu_load, gpu_top, gpu_bottom),
-                )
-            })
-            .collect();
-        if gpu_points.len() >= 2 {
-            painter.add(egui::Shape::line(
-                gpu_points,
-                Stroke::new(1.5, theme::GPU),
-            ));
-        }
-        let vram_points: Vec<egui::Pos2> = event
-            .samples
-            .iter()
-            .map(|sample| {
-                egui::pos2(
-                    x_at(sample.t_ms),
-                    y_percent(sample.vram_pct, vram_top, vram_bottom),
-                )
-            })
-            .collect();
-        if vram_points.len() >= 2 {
-            painter.add(egui::Shape::line(
-                vram_points,
-                Stroke::new(1.5, theme::VRAM),
-            ));
-        }
-        for (t, label) in [
-            (-3000, tr!("-3 s", "−3 с").to_owned()),
-            (3000, tr!("+3 s", "+3 с").to_owned()),
-        ] {
-            let align = if t < 0 {
-                Align2::LEFT_TOP
-            } else {
-                Align2::RIGHT_TOP
-            };
-            painter.text(
-                egui::pos2(x_at(t), vram_bottom + 10.0),
-                align,
-                label,
-                FontId::new(7.5, FontFamily::Proportional),
-                FAINT,
+    }
+    painter.text(
+        egui::pos2(plot.left() - 5.0, plot.top()),
+        Align2::RIGHT_TOP,
+        format!("{max_ms:.0}"),
+        FontId::new(7.6, theme::numeric_family()),
+        FAINT,
+    );
+    painter.text(
+        egui::pos2(plot.left() - 5.0, plot.bottom()),
+        Align2::RIGHT_BOTTOM,
+        "0",
+        FontId::new(7.6, theme::numeric_family()),
+        FAINT,
+    );
+    if event.median_ms > 0.0 {
+        let y = y_of(event.median_ms);
+        let mut x = plot.left();
+        while x < plot.right() {
+            let end = (x + 7.0).min(plot.right());
+            painter.line_segment(
+                [egui::pos2(x, y), egui::pos2(end, y)],
+                Stroke::new(1.0, theme::with_alpha(theme::YELLOW, 130)),
             );
-        }
-    });
-}
-
-fn stutter_timeline_entry(
-    entries: &mut Vec<(i32, String, Color32)>,
-    t_ms: i32,
-    text: String,
-    color: Color32,
-) {
-    entries.push((t_ms, text, color));
-}
-
-fn stutter_timeline(ui: &mut Ui, event: &StutterEvent) {
-    let mut entries: Vec<(i32, String, Color32)> = Vec::new();
-    for check in &event.checks {
-        let status = check.status;
-        match check.rule {
-            CheckRule::Vram if status == CheckStatus::Cause => stutter_timeline_entry(
-                &mut entries,
-                -400,
-                tr_fmt!(
-                    "VRAM reached {:.0}% before the frame",
-                    "VRAM достигла {:.0}% перед кадром",
-                    check.a
-                ),
-                RED,
-            ),
-            CheckRule::Gpu if status == CheckStatus::Consequence => stutter_timeline_entry(
-                &mut entries,
-                -100,
-                tr_fmt!(
-                    "GPU load fell {:.0} → {:.0}%; waiting for textures",
-                    "Загрузка GPU упала {:.0} → {:.0}%; видеокарта ждёт текстуры",
-                    check.a,
-                    check.b
-                ),
-                theme::YELLOW,
-            ),
-            CheckRule::Gpu if status == CheckStatus::Cause => stutter_timeline_entry(
-                &mut entries,
-                -100,
-                tr_fmt!(
-                    "GPU busy {:.0}% of the frame",
-                    "GPU занята {:.0}% кадра",
-                    check.a
-                ),
-                theme::GPU,
-            ),
-            CheckRule::Cpu if status == CheckStatus::Cause => stutter_timeline_entry(
-                &mut entries,
-                -100,
-                tr_fmt!(
-                    "CPU game thread busy {:.0}%",
-                    "Поток игры занят {:.0}%",
-                    check.a
-                ),
-                theme::CPU,
-            ),
-            CheckRule::Ram if status == CheckStatus::Cause => stutter_timeline_entry(
-                &mut entries,
-                -300,
-                tr_fmt!(
-                    "RAM {:.0}%, paging {:.0}/s",
-                    "RAM {:.0}%, подкачка {:.0}/с",
-                    check.a,
-                    check.b
-                ),
-                theme::RAM,
-            ),
-            CheckRule::Disk if status == CheckStatus::Cause => stutter_timeline_entry(
-                &mut entries,
-                -300,
-                tr_fmt!(
-                    "Disk {:.0}%, queue {:.1}",
-                    "Диск {:.0}%, очередь {:.1}",
-                    check.a,
-                    check.b
-                ),
-                theme::YELLOW,
-            ),
-            CheckRule::Background if status == CheckStatus::Cause => {
-                let text = if check.name.is_empty() {
-                    tr_fmt!(
-                        "Background load {:.0}% CPU",
-                        "Фоновая нагрузка {:.0}% CPU",
-                        check.a
-                    )
-                } else {
-                    tr_fmt!(
-                        "{} used {:.0}% CPU",
-                        "{} использовал {:.0}% CPU",
-                        check.name,
-                        check.a
-                    )
-                };
-                stutter_timeline_entry(&mut entries, -200, text, theme::YELLOW);
-            }
-            CheckRule::Thermal if status == CheckStatus::Cause => stutter_timeline_entry(
-                &mut entries,
-                -300,
-                tr_fmt!(
-                    "Clocks dropped {:.0}% at {:.0}°C",
-                    "Частоты упали на {:.0}% при {:.0}°C",
-                    check.a,
-                    check.b
-                ),
-                RED,
-            ),
-            _ => {}
+            x += 13.0;
         }
     }
-    let event_color = if event.kind == EventKind::Freeze {
+    let mut points: Vec<egui::Pos2> = Vec::new();
+    for sample in event.samples.iter().filter(|sample| shown_ms(sample) > 0.0) {
+        points.push(egui::pos2(x_of(sample.t_ms), y_of(shown_ms(sample))));
+    }
+    if points.len() > 1 {
+        painter.add(egui::Shape::line(
+            points.clone(),
+            Stroke::new(1.4, theme::accent()),
+        ));
+    }
+    let color = if event.kind == EventKind::Freeze {
         RED
     } else {
         theme::YELLOW
     };
-    if event.frame.display_latency_ms > 0.0 {
-        stutter_timeline_entry(
-            &mut entries,
-            0,
-            tr_fmt!(
-                "Frame {:.0} ms; display latency {:.0} ms — visible stutter",
-                "Кадр {:.0} мс; задержка вывода {:.0} мс — заметный рывок",
-                event.duration_ms,
-                event.frame.display_latency_ms
-            ),
-            event_color,
-        );
-    } else {
-        stutter_timeline_entry(
-            &mut entries,
-            0,
-            tr_fmt!(
-                "Frame {:.0} ms — visible stutter",
-                "Кадр {:.0} мс — заметный рывок",
-                event.duration_ms
-            ),
-            event_color,
-        );
-    }
-    let vram_cause = event
-        .checks
-        .iter()
-        .any(|check| check.rule == CheckRule::Vram && check.status == CheckStatus::Cause);
-    if vram_cause {
-        let after_min = event
-            .samples
-            .iter()
-            .filter(|sample| sample.t_ms >= 100 && sample.t_ms <= 1500)
-            .map(|sample| sample.vram_pct)
-            .fold(100.0f32, f32::min);
-        if after_min < 99.0 {
-            stutter_timeline_entry(
-                &mut entries,
-                150,
-                tr_fmt!(
-                    "VRAM fell to {:.0}% — driver moved data to RAM",
-                    "VRAM снизилась до {:.0}% — драйвер вытеснил данные в RAM",
-                    after_min
-                ),
-                theme::YELLOW,
-            );
+    for point in points {
+        if (point.x - x_of(0)).abs() < 3.5 {
+            painter.circle_filled(point, 2.8, color);
         }
     }
-    let recovery = event
-        .samples
-        .iter()
-        .find(|sample| sample.t_ms >= 150 && sample.frame_ms > 0.0)
-        .map(|sample| sample.frame_ms);
-    if let Some(frame_ms) = recovery {
-        stutter_timeline_entry(
-            &mut entries,
-            200,
-            tr_fmt!(
-                "Frame back to {:.0} ms",
-                "Время кадра снова {:.0} мс",
-                frame_ms
-            ),
-            theme::GREEN,
-        );
-    }
-    entries.sort_by_key(|entry| entry.0);
-    theme::card(ui, |ui| {
-        ui.label(
-            RichText::new(tr!("WHAT HAPPENED", "ЧТО ПРОИЗОШЛО"))
-                .size(8.3)
-                .color(FAINT)
-                .family(theme::semibold_family()),
-        );
-        ui.add_space(5.0);
-        for (index, (t_ms, text, color)) in entries.iter().enumerate() {
-            if index > 0 {
-                ui.add_space(3.0);
-            }
-            ui.horizontal_top(|ui| {
-                let label = if *t_ms == 0 {
-                    tr!("0 s", "0 с").to_owned()
-                } else {
-                    tr_fmt!("{:+.2} s", "{:+.2} с", *t_ms as f32 / 1000.0)
-                };
-                ui.add_sized(
-                    [34.0, 12.0],
-                    Label::new(RichText::new(label).size(7.5).color(FAINT)),
-                );
-                let (dot, _) = ui.allocate_exact_size(Vec2::new(6.0, 12.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(dot.center() + Vec2::new(0.0, 1.0), 2.4, *color);
-                ui.add(
-                    Label::new(RichText::new(text).size(8.1).color(TEXT))
-                        .wrap()
-                        .selectable(false),
-                );
-            });
-        }
-    });
-}
-
-fn stutter_breakdown_bar(
-    ui: &mut Ui,
-    label: String,
-    work: f32,
-    wait: f32,
-    work_color: Color32,
-    wait_color: Color32,
-) {
-    ui.label(RichText::new(label).size(8.2).color(MUTED));
-    ui.add_space(2.0);
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 15.0),
-        Sense::hover(),
+    painter.circle_filled(
+        egui::pos2(x_of(0), plot.top()),
+        2.2,
+        theme::with_alpha(color, 180),
     );
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(4), CARD3);
-    let total = (work + wait).max(0.1);
-    let work_width = rect.width() * (work / total).clamp(0.0, 1.0);
-    if work_width > 0.0 {
-        painter.rect_filled(
-            Rect::from_min_size(rect.min, Vec2::new(work_width, rect.height())),
-            CornerRadius::same(4),
-            work_color,
-        );
-    }
-    if wait > 0.0 {
-        let wait_rect = Rect::from_min_max(
-            egui::pos2(rect.left() + work_width, rect.top()),
-            rect.right_bottom(),
-        );
-        painter.rect_filled(wait_rect, CornerRadius::same(4), wait_color);
-    }
-    ui.add_space(3.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(
-            RichText::new(tr_fmt!("worked {:.0} ms", "работал {:.0} мс", work))
-                .size(8.0)
-                .color(work_color),
-        );
-        ui.label(
-            RichText::new(tr_fmt!("waited {:.0} ms", "ждал {:.0} мс", wait))
-                .size(8.0)
-                .color(wait_color),
-        );
-    });
+    painter.text(
+        egui::pos2(plot.right(), plot.top() - 2.0),
+        Align2::RIGHT_BOTTOM,
+        tr!("frame time, ms", "время кадра, мс"),
+        FontId::new(7.6, FontFamily::Proportional),
+        FAINT,
+    );
 }
 
-fn stutter_breakdown(ui: &mut Ui, event: &StutterEvent) {
-    theme::card(ui, |ui| {
-        ui.label(
-            RichText::new(tr_fmt!(
-                "WHAT MAKES UP {:.0} ms",
-                "ИЗ ЧЕГО СОСТОИТ {:.0} мс",
-                event.duration_ms
-            ))
-            .size(8.3)
-            .color(FAINT)
-            .family(theme::semibold_family()),
-        );
-        ui.add_space(5.0);
-        let frame = &event.frame;
-        stutter_breakdown_bar(
-            ui,
-            tr_fmt!(
-                "CPU: game thread",
-                "CPU: поток игры"
-            ),
-            frame.cpu_busy_ms,
-            frame.cpu_wait_ms,
-            theme::CPU,
-            theme::YELLOW,
-        );
-        ui.add_space(5.0);
-        stutter_breakdown_bar(
-            ui,
-            tr!("GPU: work", "GPU: работа").to_owned(),
-            frame.gpu_busy_ms,
-            frame.gpu_wait_ms,
-            theme::GPU,
-            theme::VRAM,
-        );
-        ui.add_space(6.0);
-        let explanation = match event.cause {
-            Cause::Vram => tr!(
-                "The frame waited in both CPU and GPU — the bottleneck is not compute, but data delivery to VRAM.",
-                "Кадр ждал и CPU, и GPU — узкое место не в расчётах, а в доставке данных в видеопамять."
-            ),
-            Cause::Ram => tr!(
-                "Waiting for data from RAM or the page file.",
-                "Ожидание данных из RAM или файла подкачки."
-            ),
-            Cause::Disk => tr!(
-                "Waiting for data from the disk.",
-                "Ожидание данных с диска."
-            ),
-            Cause::GpuLimited => tr!(
-                "The GPU was busy almost the whole frame — lower graphics settings or resolution.",
-                "GPU была занята почти весь кадр — снизьте настройки графики или разрешение."
-            ),
-            Cause::CpuLimited => tr!(
-                "The CPU game thread was busy almost the whole frame — the game is CPU-limited.",
-                "Поток игры был занят почти весь кадр — игра упирается в CPU."
-            ),
-            Cause::Background => tr!(
-                "A background process took CPU time from the game.",
-                "Фоновый процесс забрал время CPU у игры."
-            ),
-            Cause::Thermal => tr!(
-                "Reduced clocks stretched the frame.",
-                "Снижение частот растянуло кадр."
-            ),
-            Cause::Game => tr!(
-                "No hardware bottleneck found — likely shader compilation or asset loading.",
-                "Аппаратного узкого места нет — вероятно, компиляция шейдеров или загрузка ассетов."
-            ),
-            Cause::Undetermined => tr!(
-                "Not enough data to break the frame down.",
-                "Недостаточно данных, чтобы разложить кадр."
-            ),
-        };
-        ui.add(
-            Label::new(RichText::new(explanation).size(8.2).color(MUTED)).wrap(),
-        );
-    });
-}
-
-fn stutter_check_text(check: &stutter::Check) -> String {
-    let status = check_status_label(check.status);
+fn stutter_check_values(check: &stutter::Check) -> String {
     match check.rule {
-        CheckRule::Vram => tr_fmt!(
-            "VRAM {:.0}% — {}",
-            "VRAM {:.0}% — {}",
-            check.a,
-            status
-        ),
-        CheckRule::Gpu => {
-            if check.status == CheckStatus::Consequence {
-                tr_fmt!(
-                    "GPU {:.0} → {:.0}% — consequence of the VRAM shortage",
-                    "GPU {:.0} → {:.0}% — следствие нехватки VRAM",
-                    check.a,
-                    check.b
-                )
-            } else {
-                tr_fmt!(
-                    "GPU busy {:.0}% of the frame — {}",
-                    "GPU занята {:.0}% кадра — {}",
-                    check.a,
-                    status
-                )
-            }
-        }
-        CheckRule::Cpu => tr_fmt!(
-            "CPU game thread {:.0}%, GPU {:.0}% — {}",
-            "Поток игры {:.0}%, GPU {:.0}% — {}",
-            check.a,
-            check.b,
-            status
-        ),
-        CheckRule::Ram => tr_fmt!(
-            "RAM {:.0}%, paging {:.0}/s, hard faults {:.0}/s — {}",
-            "RAM {:.0}%, подкачка {:.0}/с, жёсткие ошибки {:.0}/с — {}",
-            check.a,
-            check.b,
-            check.c,
-            status
-        ),
         CheckRule::Disk => tr_fmt!(
-            "Disk {:.0}%, queue {:.1} — {}",
-            "Диск {:.0}%, очередь {:.1} — {}",
+            "overlap {:.0} ms · longest {:.0} ms · disk {:.0} ms",
+            "перекрытие {:.0} мс · самая долгая {:.0} мс · диск {:.0} мс",
             check.a,
             check.b,
-            status
+            check.c
         ),
-        CheckRule::Background => {
-            if check.name.is_empty() {
-                tr_fmt!(
-                    "Background load {:.0}% CPU — {}",
-                    "Фоновая нагрузка {:.0}% CPU — {}",
-                    check.a,
-                    status
-                )
-            } else {
-                tr_fmt!(
-                    "Background: {} {:.0}% CPU — {}",
-                    "Фон: {} {:.0}% CPU — {}",
-                    check.name,
-                    check.a,
-                    status
-                )
-            }
-        }
-        CheckRule::Thermal => tr_fmt!(
-            "{:.0}°C, clocks -{:.0}% — {}",
-            "{:.0}°C, частоты -{:.0}% — {}",
-            check.b,
+        CheckRule::Cpu => tr_fmt!(
+            "{:.0} of {:.0} ms ({:.0} %)",
+            "{:.0} из {:.0} мс ({:.0} %)",
             check.a,
-            status
+            check.b,
+            check.c
         ),
-        CheckRule::Game => match check.status {
-            CheckStatus::Cause => tr!(
-                "All hardware causes excluded — likely the game",
-                "Все аппаратные причины исключены — вероятно, игра"
-            )
-            .to_owned(),
-            CheckStatus::Unknown => tr!(
-                "Some checks had no data",
-                "Часть проверок без данных"
-            )
-            .to_owned(),
-            _ => tr!(
-                "A hardware cause was found — the game is not blamed",
-                "Найдена аппаратная причина — игра не виновата"
-            )
-            .to_owned(),
-        },
+        CheckRule::Gpu => tr_fmt!(
+            "{:.0} of {:.0} ms ({:.0} %)",
+            "{:.0} из {:.0} мс ({:.0} %)",
+            check.a,
+            check.b,
+            check.c
+        ),
+        CheckRule::Driver => tr_fmt!(
+            "DPC {:.0} % · {:.0} ms · wait {:.0} %",
+            "DPC {:.0} % · {:.0} мс · ожидание {:.0} %",
+            check.a,
+            check.b,
+            check.c
+        ),
+        CheckRule::Background => tr_fmt!(
+            "{:.0} % CPU · busy {:.0} ms · wait {:.0} %",
+            "{:.0} % CPU · занято {:.0} мс · ожидание {:.0} %",
+            check.a,
+            check.b,
+            check.c
+        ),
+        CheckRule::Shaders => tr_fmt!(
+            "GPU {:.0} % · GPU wait {:.0} ms",
+            "GPU {:.0} % · ожидание GPU {:.0} мс",
+            check.a,
+            check.b
+        ),
+        CheckRule::Overclock => tr_fmt!(
+            "clock drop {:.0} % · TDR {:.0} · WHEA {:.0}",
+            "просадка {:.0} % · TDR {:.0} · WHEA {:.0}",
+            check.a,
+            check.b,
+            check.c
+        ),
+        CheckRule::Vram => tr_fmt!("{:.0} % used", "{:.0} % занято", check.a),
+        CheckRule::Ram => tr_fmt!("{:.0} % used", "{:.0} % занято", check.a),
+        CheckRule::Temperatures => tr_fmt!(
+            "CPU {:.0} °C · GPU {:.0} °C",
+            "CPU {:.0} °C · GPU {:.0} °C",
+            check.a,
+            check.b
+        ),
+        CheckRule::Game => tr_fmt!(
+            "delay {:.0} ms · median {:.1} ms",
+            "задержка {:.0} мс · медиана {:.1} мс",
+            check.a,
+            check.b
+        ),
     }
 }
 
 fn stutter_checks(ui: &mut Ui, event: &StutterEvent) {
-    theme::card(ui, |ui| {
-        ui.label(
-            RichText::new(tr!("WHAT WAS CHECKED", "ЧТО ПРОВЕРЕНО"))
-                .size(8.3)
-                .color(FAINT)
-                .family(theme::semibold_family()),
-        );
-        ui.add_space(5.0);
-        for (index, check) in event.checks.iter().enumerate() {
-            if index > 0 {
-                ui.add_space(3.0);
-            }
-            let color = match check.status {
-                CheckStatus::Cause => RED,
-                CheckStatus::Consequence => theme::YELLOW,
-                CheckStatus::Excluded => FAINT,
-                CheckStatus::Unknown => MUTED,
-            };
-            ui.horizontal_top(|ui| {
-                let (dot, _) = ui.allocate_exact_size(Vec2::new(6.0, 12.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(dot.center() + Vec2::new(0.0, 1.0), 2.4, color);
-                ui.add(
-                    Label::new(
-                        RichText::new(stutter_check_text(check))
-                            .size(8.2)
-                            .color(if check.status == CheckStatus::Excluded {
-                                MUTED
-                            } else {
-                                TEXT
-                            }),
-                    )
-                    .wrap()
-                    .selectable(false),
+    for check in &event.checks {
+        let color = match check.status {
+            CheckStatus::Cause => stutter::cause_color(event.cause),
+            CheckStatus::NotCause => GREEN,
+            CheckStatus::NoData => FAINT,
+            CheckStatus::Context => MUTED,
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(check_rule_label(check.rule))
+                    .size(8.5)
+                    .color(TEXT)
+                    .family(theme::semibold_family()),
+            );
+            ui.label(
+                RichText::new(check_status_label(check.status))
+                    .size(8.2)
+                    .color(color),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(stutter_check_values(check))
+                        .size(8.0)
+                        .color(FAINT)
+                        .family(theme::numeric_family()),
                 );
             });
-        }
-    });
-}
-
-fn stutter_advice(ui: &mut Ui, event: &StutterEvent) -> bool {
-    let background_name = event
-        .checks
-        .iter()
-        .find(|check| check.rule == CheckRule::Background)
-        .map(|check| check.name.clone())
-        .unwrap_or_default();
-    let (advice, show_vram) = match event.cause {
-        Cause::Vram => (
-            tr!(
-                "Close apps that hold VRAM (browser tabs, overlays, capture tools). If that does not help, lower texture quality — the game is hitting the VRAM limit.",
-                "Закройте приложения, занимающие видеопамять (вкладки браузера, оверлеи, средства захвата). Если не поможет — снизьте качество текстур: игра упирается в лимит VRAM."
-            )
-            .to_owned(),
-            true,
-        ),
-        Cause::Ram => (
-            tr!(
-                "Close memory-heavy apps and make sure the page file is enabled.",
-                "Закройте приложения, занимающие много памяти, и убедитесь, что включён файл подкачки."
-            )
-            .to_owned(),
-            false,
-        ),
-        Cause::Disk => (
-            tr!(
-                "Move the game to an SSD and close disk-heavy tasks.",
-                "Перенесите игру на SSD и закройте задачи, нагружающие диск."
-            )
-            .to_owned(),
-            false,
-        ),
-        Cause::Background => {
-            let text = if background_name.is_empty() {
-                tr!(
-                    "Close background apps or limit their CPU usage.",
-                    "Закройте фоновые приложения или ограничьте их загрузку CPU."
-                )
-                .to_owned()
-            } else {
-                tr_fmt!(
-                    "Close {background_name} or limit its CPU usage.",
-                    "Закройте {background_name} или ограничьте его загрузку CPU."
-                )
-            };
-            (text, false)
-        }
-        Cause::Thermal => (
-            tr!(
-                "Check cooling, clean the dust filters and reduce overclock or voltage.",
-                "Проверьте охлаждение, очистите пылевые фильтры и снизьте разгон или напряжение."
-            )
-            .to_owned(),
-            false,
-        ),
-        Cause::GpuLimited => (
-            tr!(
-                "Lower graphics settings or resolution — the GPU is at its limit.",
-                "Снизьте настройки графики или разрешение — GPU на пределе."
-            )
-            .to_owned(),
-            false,
-        ),
-        Cause::CpuLimited => (
-            tr!(
-                "Limit background CPU load and reduce CPU-heavy settings (draw distance, crowd density).",
-                "Ограничьте фоновую нагрузку CPU и снизьте нагружающие CPU настройки (дальность прорисовки, плотность толпы)."
-            )
-            .to_owned(),
-            false,
-        ),
-        Cause::Game => (
-            tr!(
-                "No hardware limit found — likely shader compilation or asset loading. Update GPU drivers and pre-warm shaders.",
-                "Аппаратного ограничения нет — вероятно, компиляция шейдеров или загрузка ассетов. Обновите драйверы GPU и прогрейте шейдеры."
-            )
-            .to_owned(),
-            false,
-        ),
-        Cause::Undetermined => (
-            tr!(
-                "Not enough data — keep capture running longer; the cause will be refined.",
-                "Недостаточно данных — играйте дольше с запущенным захватом; причина уточнится."
-            )
-            .to_owned(),
-            false,
-        ),
-    };
-    let mut clicked = false;
-    Frame::NONE
-        .fill(theme::mix(CARD, theme::accent(), 0.07))
-        .stroke(Stroke::new(1.0, theme::with_alpha(theme::accent(), 72)))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(tr!("WHAT TO DO", "ЧТО СДЕЛАТЬ"))
-                            .size(8.3)
-                            .color(FAINT)
-                            .family(theme::semibold_family()),
-                    );
-                    ui.add(
-                        Label::new(RichText::new(advice).size(8.6).color(TEXT)).wrap(),
-                    );
-                });
-                if show_vram {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if action_button(
-                            ui,
-                            theme::Icon::Search,
-                            tr!("Open “VRAM”", "Открыть «Видеопамять»"),
-                            theme::accent(),
-                            Color32::from_rgb(0x0b, 0x10, 0x06),
-                            true,
-                            Vec2::new(176.0, 32.0),
-                        ) {
-                            clicked = true;
-                        }
-                    });
-                }
-            });
         });
-    clicked
+        if !check.name.is_empty() {
+            ui.label(
+                RichText::new(format!("  {}", check.name))
+                    .size(7.8)
+                    .color(FAINT),
+            );
+        }
+    }
 }
 
 fn stutter_empty_detail(ui: &mut Ui, text: &str) {
     theme::card(ui, |ui| {
         ui.add_space(28.0);
         ui.vertical_centered(|ui| {
-            ui.label(
-                RichText::new(text)
-                    .size(12.0)
-                    .color(MUTED)
-                    .family(theme::semibold_family()),
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, CornerRadius::same(11), CARD2);
+            theme::paint_icon(
+                &painter.with_clip_rect(rect),
+                Rect::from_center_size(rect.center(), Vec2::splat(20.0)),
+                theme::Icon::Chart,
+                FAINT,
+                1.8,
             );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(tr!(
-                    "Events appear automatically while capture is running.",
-                    "События появляются автоматически во время захвата."
-                ))
-                .size(8.5)
-                .color(FAINT),
-            );
+            ui.add_space(10.0);
+            ui.label(RichText::new(text).size(9.0).color(MUTED));
         });
         ui.add_space(28.0);
     });
@@ -8262,9 +8611,7 @@ fn vram_stat_card(ui: &mut Ui, title: &str, value: &str, sub: &str, color: Color
                 .color(color)
                 .family(theme::numeric_family()),
         );
-        ui.add(
-            Label::new(RichText::new(sub).size(8.0).color(MUTED)).truncate(),
-        );
+        ui.add(Label::new(RichText::new(sub).size(8.0).color(MUTED)).truncate());
     });
 }
 
@@ -8321,9 +8668,7 @@ fn vram_row_ui(
                                 let name_response = ui.add_sized(
                                     [name_avail, 16.0],
                                     Label::new(
-                                        RichText::new(&process.name)
-                                            .font(name_font)
-                                            .color(TEXT),
+                                        RichText::new(&process.name).font(name_font).color(TEXT),
                                     )
                                     .truncate()
                                     .show_tooltip_when_elided(false)
@@ -8336,13 +8681,14 @@ fn vram_row_ui(
                                 if name_elided {
                                     attach_full_text_tooltip(name_response, &process.name);
                                 }
-                                ui.label(
-                                    RichText::new(pid_text).font(pid_font).color(FAINT),
-                                );
+                                ui.label(RichText::new(pid_text).font(pid_font).color(FAINT));
                             });
 
                             let path = process.exe.as_deref();
-                            let path_text = path.unwrap_or(tr!("process path unavailable", "путь процесса недоступен"));
+                            let path_text = path.unwrap_or(tr!(
+                                "process path unavailable",
+                                "путь процесса недоступен"
+                            ));
                             let path_font = FontId::new(8.0, FontFamily::Monospace);
                             let path_width = ui
                                 .painter()
@@ -8366,9 +8712,7 @@ fn vram_row_ui(
                                     Sense::hover()
                                 }),
                             );
-                            if path_elided
-                                && let Some(path) = path
-                            {
+                            if path_elided && let Some(path) = path {
                                 attach_full_text_tooltip(path_response, path);
                             }
                         });
@@ -8386,7 +8730,11 @@ fn vram_row_ui(
                                 .family(theme::numeric_family()),
                         );
                         if above {
-                            ui.label(RichText::new(tr!("above threshold", "выше порога")).size(7.4).color(RED));
+                            ui.label(
+                                RichText::new(tr!("above threshold", "выше порога"))
+                                    .size(7.4)
+                                    .color(RED),
+                            );
                         } else if !can_manage {
                             ui.label(
                                 RichText::new(tr!("system process", "системный процесс"))
@@ -8423,8 +8771,7 @@ fn vram_row_ui(
                     Vec2::new(columns.actions, 40.0),
                     Layout::right_to_left(Align::Center),
                     |ui| {
-                        let can_block =
-                            vram::can_block(&process.name, process.exe.as_deref());
+                        let can_block = vram::can_block(&process.name, process.exe.as_deref());
                         let block_label = if blocked {
                             tr!("Unblock", "Разблокировать")
                         } else {
@@ -8452,8 +8799,9 @@ fn vram_row_ui(
                         let mut kill_response =
                             vram_button(ui, tr!("Kill", "Убить"), RED, 62.0, can_manage);
                         if !can_manage {
-                            kill_response = kill_response
-                                .on_disabled_hover_text(reason.unwrap_or(tr!("action forbidden", "действие запрещено")));
+                            kill_response = kill_response.on_disabled_hover_text(
+                                reason.unwrap_or(tr!("action forbidden", "действие запрещено")),
+                            );
                         }
                         if kill_response.clicked() {
                             pending.kill = Some((process.pid, process.name.clone()));
@@ -8475,7 +8823,11 @@ fn vram_process_icon(ui: &mut Ui, texture: Option<&egui::TextureHandle>) {
             Color32::WHITE,
         );
     } else {
-        painter.rect_filled(rect, CornerRadius::same(7), Color32::from_rgb(0x1c, 0x24, 0x2e));
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(7),
+            Color32::from_rgb(0x1c, 0x24, 0x2e),
+        );
         theme::paint_icon(
             &painter.with_clip_rect(rect),
             rect.shrink(6.0),
@@ -8800,12 +9152,7 @@ fn layout_overlay(ui: &mut Ui, lines: &[OverlayLine], pad: f32) -> OverlayLayout
             .as_ref()
             .map(|galley| galley.size().y)
             .unwrap_or(0.0)
-            .max(
-                right
-                    .as_ref()
-                    .map(|galley| galley.size().y)
-                    .unwrap_or(0.0),
-            );
+            .max(right.as_ref().map(|galley| galley.size().y).unwrap_or(0.0));
         entries.push(OverlayLineLayout {
             left,
             right,
@@ -8910,7 +9257,10 @@ fn paint_overlay_notice(
             radius,
             Stroke::new(
                 1.0,
-                theme::with_alpha(theme::RED, (170.0 * opacity).round().clamp(0.0, 255.0) as u8),
+                theme::with_alpha(
+                    theme::RED,
+                    (170.0 * opacity).round().clamp(0.0, 255.0) as u8,
+                ),
             ),
             egui::StrokeKind::Inside,
         );
@@ -8964,21 +9314,23 @@ fn paint_overlay_watch_line(
 
 fn text_w_value(painter: &egui::Painter, text: &str, size: f32, scale: f32) -> f32 {
     painter
-        .layout_no_wrap(text.to_owned(), style_value_font(size, scale), Color32::WHITE)
+        .layout_no_wrap(
+            text.to_owned(),
+            style_value_font(size, scale),
+            Color32::WHITE,
+        )
         .size()
         .x
         / scale
 }
 
-fn text_w_label(
-    painter: &egui::Painter,
-    text: &str,
-    size: f32,
-    scale: f32,
-    bold: bool,
-) -> f32 {
+fn text_w_label(painter: &egui::Painter, text: &str, size: f32, scale: f32, bold: bool) -> f32 {
     painter
-        .layout_no_wrap(text.to_owned(), style_font(size, scale, bold), Color32::WHITE)
+        .layout_no_wrap(
+            text.to_owned(),
+            style_font(size, scale, bold),
+            Color32::WHITE,
+        )
         .size()
         .x
         / scale
@@ -9012,7 +9364,10 @@ fn metric_voltage(value: Option<f32>) -> Option<String> {
 fn overlay_cpu_clock_text(average: Option<f32>, maximum: Option<f32>) -> String {
     match (average, maximum) {
         (Some(average), Some(maximum)) if (average - maximum).abs() >= 1.0 => {
-            tr_fmt!("{average:.0} / {maximum:.0} MHz", "{average:.0} / {maximum:.0} МГц")
+            tr_fmt!(
+                "{average:.0} / {maximum:.0} MHz",
+                "{average:.0} / {maximum:.0} МГц"
+            )
         }
         (Some(average), _) => tr_fmt!("{average:.0} MHz", "{average:.0} МГц"),
         _ => tr!("n/a MHz", "н/д МГц").to_owned(),
@@ -9072,7 +9427,8 @@ fn panel_gpu_metrics(data: &OverlayData, vis: &OverlayVisibility) -> Option<Stri
 fn panel_vram_text(data: &OverlayData, vis: &OverlayVisibility) -> String {
     let mut text = match (data.vram_used, data.vram_total) {
         (Some(used), Some(total)) if total > 0.0 => tr_fmt!(
-            "{:.1} / {:.1} GB · {:.0}%", "{:.1} / {:.1} ГБ · {:.0}%",
+            "{:.1} / {:.1} GB · {:.0}%",
+            "{:.1} / {:.1} ГБ · {:.0}%",
             used / 1024.0,
             total / 1024.0,
             used / total * 100.0
@@ -9096,8 +9452,11 @@ fn panel_vram_text(data: &OverlayData, vis: &OverlayVisibility) -> String {
 fn panel_ram_text(data: &OverlayData) -> String {
     if data.ram_total_gb > 0.0 {
         tr_fmt!(
-            "{:.1} / {:.0} GB · {:.0}%", "{:.1} / {:.0} ГБ · {:.0}%",
-            data.ram_used_gb, data.ram_total_gb, data.ram_load
+            "{:.1} / {:.0} GB · {:.0}%",
+            "{:.1} / {:.0} ГБ · {:.0}%",
+            data.ram_used_gb,
+            data.ram_total_gb,
+            data.ram_load
         )
     } else {
         tr!("n/a", "н/д").to_owned()
@@ -9162,12 +9521,15 @@ fn panel_geometry(
     } else {
         data.low01_label.clone()
     };
-    let low1_card_w = text_w_label(painter, &data.low1_label, 15.0, scale, false)
-        .max(text_w_value(painter, &overlay_low_text(data.low1), 42.0, scale))
-        + 32.0;
-    let low01_card_w = text_w_label(painter, &low01_title, 15.0, scale, false)
-        .max(text_w_value(painter, &overlay_low_text(data.low01), 42.0, scale))
-        + 32.0;
+    let low1_card_w = text_w_label(painter, &data.low1_label, 15.0, scale, false).max(
+        text_w_value(painter, &overlay_low_text(data.low1), 42.0, scale),
+    ) + 32.0;
+    let low01_card_w = text_w_label(painter, &low01_title, 15.0, scale, false).max(text_w_value(
+        painter,
+        &overlay_low_text(data.low01),
+        42.0,
+        scale,
+    )) + 32.0;
     let mut width = (low1_card_w + low01_card_w + 18.0 + 32.0).max(360.0);
     width = width.max(22.0 + fps_w + 23.0 + fps_label_w + 22.0);
     width = width.max(22.0 + frame_w + 22.0);
@@ -9201,8 +9563,7 @@ fn panel_geometry(
     }
     if vis.vram {
         width = width.max(
-            18.0
-                + text_w_label(painter, "VRAM", 24.0, scale, true)
+            18.0 + text_w_label(painter, "VRAM", 24.0, scale, true)
                 + 12.0
                 + text_w_value(painter, &vram_text, 24.0, scale)
                 + 18.0,
@@ -9215,8 +9576,7 @@ fn panel_geometry(
             8.0 + text_w_label(painter, &ram_speed, 20.0, scale, false)
         };
         width = width.max(
-            18.0
-                + text_w_label(painter, "RAM", 24.0, scale, true)
+            18.0 + text_w_label(painter, "RAM", 24.0, scale, true)
                 + speed_w
                 + 12.0
                 + text_w_value(painter, &ram_text, 24.0, scale)
@@ -9390,8 +9750,13 @@ fn compact_geometry(
     let sep1_x = margin + fps_w;
     let frame_x = sep1_x + 22.0;
     let frame_text = tr_fmt!("{:.1}  ms", "{:.1}  мс", data.frame_ms);
-    let frame_w = text_w_value(painter, &frame_text, 15.5, scale)
-        .max(text_w_label(painter, tr!("frame", "кадр"), 10.0, scale, false));
+    let frame_w = text_w_value(painter, &frame_text, 15.5, scale).max(text_w_label(
+        painter,
+        tr!("frame", "кадр"),
+        10.0,
+        scale,
+        false,
+    ));
     let lows_x = frame_x + frame_w + 18.0;
 
     let low1_label = if data.low1_label.eq_ignore_ascii_case("1% low") {
@@ -9523,10 +9888,7 @@ fn compact_geometry(
         let width = text_w_label(painter, &header, 11.5, scale, true)
             .max(text_w_value(painter, &value, 13.0, scale))
             + 6.0;
-        bottom.push(CompactColumn {
-            kind,
-            x: bx,
-        });
+        bottom.push(CompactColumn { kind, x: bx });
         bx += width + 24.0;
     }
     let bottom_total = if bottom.is_empty() {
@@ -9599,7 +9961,10 @@ fn paint_style_bar(
     if fraction > 0.0 {
         let filled = Rect::from_min_size(
             rect.min,
-            Vec2::new((rect.width() * fraction).max(radius as f32 * 1.2), rect.height()),
+            Vec2::new(
+                (rect.width() * fraction).max(radius as f32 * 1.2),
+                rect.height(),
+            ),
         );
         painter.rect_filled(filled, CornerRadius::same(radius), fill);
     }
@@ -9739,8 +10104,11 @@ fn paint_panel_overlay(
         style_value_font(44.0, scale),
         white,
     );
-    let unit_galley =
-        painter.layout_no_wrap(tr!("ms", "мс").to_owned(), style_font(20.0, scale, false), muted);
+    let unit_galley = painter.layout_no_wrap(
+        tr!("ms", "мс").to_owned(),
+        style_font(20.0, scale, false),
+        muted,
+    );
     let unit_x = panel.right() - 22.0 * scale - unit_galley.size().x;
     let frame_x = unit_x - 26.0 * scale - frame_galley.size().x;
     painter.galley(
@@ -10100,7 +10468,15 @@ fn paint_compact_overlay(
 
     if let Some(x) = geometry.cpu_x {
         let center = p(x + 20.0, 29.5);
-        paint_style_ring(painter, center, 20.0 * scale, 3.5 * scale, data.cpu_load / 100.0, cpu_color, track);
+        paint_style_ring(
+            painter,
+            center,
+            20.0 * scale,
+            3.5 * scale,
+            data.cpu_load / 100.0,
+            cpu_color,
+            track,
+        );
         let word_x = x + 50.0;
         let cpu_word =
             painter.layout_no_wrap("CPU".to_owned(), style_font(12.0, scale, true), white);
@@ -10217,10 +10593,7 @@ fn paint_compact_overlay(
         style_font(10.5, scale, true),
         accent,
     );
-    let graph = Rect::from_min_max(
-        p(63.0, 77.0),
-        p(geometry.width - 178.0, 104.0),
-    );
+    let graph = Rect::from_min_max(p(63.0, 77.0), p(geometry.width - 178.0, 104.0));
     let frame_values: Vec<f32> = if preview {
         demo_overlay_series(96, 13.0, 0.9, 0.53, 9.5)
     } else {
@@ -10281,10 +10654,7 @@ fn paint_compact_overlay(
     );
 
     if let Some(row3_y) = geometry.row3_y {
-        let row3 = Rect::from_min_max(
-            p(0.0, row3_y),
-            p(geometry.width, row3_y + 49.0),
-        );
+        let row3 = Rect::from_min_max(p(0.0, row3_y), p(geometry.width, row3_y + 49.0));
         painter.rect_filled(row3, cr(18.0), bg);
         for column in &geometry.bottom {
             let header_y = row3_y + 7.0;
@@ -10316,9 +10686,7 @@ fn paint_compact_overlay(
                         String::new()
                     },
                 ),
-                CompactColumnKind::Ram => {
-                    (ram_color, "RAM".to_owned(), compact_ram_bottom(data))
-                }
+                CompactColumnKind::Ram => (ram_color, "RAM".to_owned(), compact_ram_bottom(data)),
             };
             painter.text(
                 p(column.x, header_y),
@@ -10377,4 +10745,3 @@ fn app_y(cfg: &Config) -> f32 {
 fn overlay_viewport_id() -> ViewportId {
     ViewportId::from_hash_of(OVERLAY_VIEWPORT)
 }
-

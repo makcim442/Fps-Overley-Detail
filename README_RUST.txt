@@ -1,4 +1,4 @@
-Fps Overlay Deteil 1.10.5 — FPS / diagnostics overlay
+Fps Overlay Deteil 1.10.6 — FPS / diagnostics overlay
 =========================================
 
 A lightweight overlay for FPS, frame time, 1% and 0.1% lows, power draw and
@@ -32,6 +32,14 @@ names show the full text in a tooltip on hover and keyboard focus.
 Version 1.10.5 also added the Stutter analysis page: live micro-stutter and
 freeze detection, probable causes, saved event slices and an optional overlay
 line.
+Version 1.10.6 reworked Stutter analysis: a frame must now be both above the
+configured millisecond thresholds and clearly above the 5 s median, every
+freeze gets a cause with evidence and a proof level, and a configurable manual
+mark hotkey saves the last 10 s even when frames are smooth.
+The 1.10.6 build also restores FPS capture when PresentMon's process filter
+returns no frames: it falls back to a client-side filter and then to the
+foreground application. The overlay re-asserts topmost with SetWindowPos and
+no longer re-applies DWM frame attributes, removing the brief white outline.
 
 File: FOD.exe — a standalone portable executable. PresentMon and FOD.Sensors
 are embedded and extracted to %TEMP% on first launch.
@@ -289,7 +297,7 @@ NOTE
   New fields in 1.10: vram_threshold_mb (threshold, MB), vram_auto_refresh
   (table auto-refresh), watch_processes (names for the watcher).
   Field in 1.10.4: graph_range — "off", "1m", "5m" or "15m".
-  Fields in 1.10.5: stutter_enabled, stutter_micro_ratio,
-  stutter_freeze_ratio, stutter_min_freeze_ms, stutter_buffer_secs,
-  stutter_overlay_line and stutter_sound.
+  Fields in 1.10.5: stutter_enabled, stutter_overlay_line, stutter_sound.
+  Fields in 1.10.6: stutter_micro_ms, stutter_freeze_ms,
+  stutter_median_extra_ms, stutter_manual_hotkey and stutter_schema_version.
   The "My setup" button shows the full PC specifications and copies them.
